@@ -1,11 +1,11 @@
-﻿#include "core/update.h"
+#include "core/update.h"
 #include "core/config.h"
 #include <atomic>
 #include <string>
 #include <wininet.h>
 
-const wchar_t *APP_VERSION = L"v.0.2";
-const wchar_t *APP_VERSION_RAW = L"0.2.0";
+const wchar_t *APP_VERSION = L"v.0.3.4";
+const wchar_t *APP_VERSION_RAW = L"0.3.4";
 static const wchar_t *VER_URL =
     L"https://raw.githubusercontent.com/Agzes/OntyTask/main/version";
 const wchar_t *URL_RELEASES = L"https://github.com/Agzes/OntyTask/releases";

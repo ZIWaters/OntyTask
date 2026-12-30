@@ -190,6 +190,31 @@ If you're creating a translation for another language, this table shows you wher
 | `progress`           | Progress bar                                                                     | Прогресс-бар                                                                        | Status bar                | Playback progress        |
 | `eta`                | ETA                                                                              | Осталось                                                                            | Status bar                | Playback time left       |
 
+| `lib_title` | Recorded files | Записи | 录制文件 | OntyTask library | lib_title |
+| `lib_empty` | No recordings yet. Press Record to start. | Записей пока нет. Нажмите «Запись». | 暂无录制文件，点击录制开始 | OntyTask library | lib_empty |
+| `lib_checked` | selected | выбрано | 已勾选 | OntyTask library | lib_checked |
+| `lib_times` | times | раз | 次 | OntyTask library | lib_times |
+| `lib_forever` | Loop forever | Повторять всегда | 一直循环 | OntyTask library | lib_forever |
+| `lib_forever_menu` | Loop forever (F12 stops) | Повторять всегда (F12 — стоп) | 一直循环（F12 停止） | OntyTask library | lib_forever_menu |
+| `lib_play_this` | Play this item | Воспроизвести этот файл | 播放此项 | OntyTask library | lib_play_this |
+| `lib_play_checked` | Play selected items (F10) | Воспроизвести выбранные (F10) | 播放勾选的文件 (F10) | OntyTask library | lib_play_checked |
+| `lib_check` | Include in playback | Включить в воспроизведение | 勾选播放 | OntyTask library | lib_check |
+| `lib_uncheck` | Remove from playback selection | Исключить из воспроизведения | 取消勾选 | OntyTask library | lib_uncheck |
+| `lib_only_check` | Select only this item | Выбрать только этот файл | 仅勾选此项 | OntyTask library | lib_only_check |
+| `lib_check_all` | Select all | Выбрать все | 全部勾选 | OntyTask library | lib_check_all |
+| `lib_uncheck_all` | Clear selection | Снять выбор | 全部取消勾选 | OntyTask library | lib_uncheck_all |
+| `lib_delete` | Delete recording... | Удалить запись... | 删除录制文件... | OntyTask library | lib_delete |
+| `lib_delete_confirm` | Delete recording "%s"? | Удалить запись «%s»? | 确定删除录制文件“%s”吗？ | OntyTask library | lib_delete_confirm |
+| `lib_refresh` | Refresh list | Обновить список | 刷新列表 | OntyTask library | lib_refresh |
+| `lib_import` | Import recordings... | Импортировать записи... | 导入录制文件... | OntyTask library | lib_import |
+| `lib_import_ok` | Added to the recording list | Добавлено в список записей | 已添加到录制列表 | OntyTask library | lib_import_ok |
+| `lib_reveal` | Show in Explorer | Показать в Проводнике | 在资源管理器中显示 | OntyTask library | lib_reveal |
+| `lib_folder` | Open recordings folder | Открыть папку записей | 打开录制文件夹 | OntyTask library | lib_folder |
+| `lib_all_done` | Finished playing all selected recordings | Все выбранные записи воспроизведены | 已播放完所有勾选的录制文件 | OntyTask library | lib_all_done |
+| `lib_no_checked` | Select at least one recording first | Сначала выберите записи для воспроизведения | 请先勾选要播放的录制文件 | OntyTask library | lib_no_checked |
+| `lib_rec_saved` | Recording saved and added to the list | Запись сохранена и добавлена в список | 录制已保存并加入列表 | OntyTask library | lib_rec_saved |
+| `lib_not_found` | Recording file not found | Файл записи не найден | 录制文件不存在 | OntyTask library | lib_not_found |
+| `hk_stop` | Stop (F12) | Стоп (F12) | 停止 (F12) | OntyTask library | hk_stop |
 ---
 
 ## How to Test Your Translation

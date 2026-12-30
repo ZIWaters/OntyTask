@@ -105,7 +105,7 @@ void ConfigLoad() {
   int defTheme = GetSystemDefaultTheme();
   g_cfg.theme =
       GetPrivateProfileIntW(L"OntyTask", L"theme", defTheme, ini.c_str());
-  g_cfg.lang = GetPrivateProfileIntW(L"OntyTask", L"lang", 1, ini.c_str());
+  g_cfg.lang = GetPrivateProfileIntW(L"OntyTask", L"lang", 3, ini.c_str());
   g_cfg.statusbarTop =
       GetPrivateProfileIntW(L"OntyTask", L"statusbar_top", 1, ini.c_str());
   g_cfg.statusbarShow =
@@ -265,11 +265,11 @@ void ConfigLoad() {
   if (g_cfg.opacity > 100)
     g_cfg.opacity = 100;
   g_cfg.uiScale =
-      GetPrivateProfileIntW(L"OntyTask", L"ui_scale", 100, ini.c_str());
+      GetPrivateProfileIntW(L"OntyTask", L"ui_scale", 200, ini.c_str());
   if (g_cfg.uiScale < 100 || g_cfg.uiScale > 200)
-    g_cfg.uiScale = 100;
+    g_cfg.uiScale = 200;
   if (g_cfg.lang < 0 || g_cfg.lang > 3)
-    g_cfg.lang = 1;
+    g_cfg.lang = 3;
   g_cfg.recordMods =
       GetPrivateProfileIntW(L"OntyTask", L"record_mods", -1, ini.c_str());
   g_cfg.recordVk =
@@ -278,6 +278,15 @@ void ConfigLoad() {
       GetPrivateProfileIntW(L"OntyTask", L"play_mods", -1, ini.c_str());
   g_cfg.playVk =
       GetPrivateProfileIntW(L"OntyTask", L"play_vk", -1, ini.c_str());
+  g_cfg.stopMods =
+      GetPrivateProfileIntW(L"OntyTask", L"stop_mods", 0, ini.c_str());
+  g_cfg.stopVk =
+      GetPrivateProfileIntW(L"OntyTask", L"stop_vk", VK_F12, ini.c_str());
+  if (g_cfg.stopMods < 0 || g_cfg.stopMods > 15 || g_cfg.stopVk < 1 ||
+      g_cfg.stopVk > 255) {
+    g_cfg.stopMods = 0;
+    g_cfg.stopVk = VK_F12;
+  }
   if (g_cfg.recordMods < 0 || g_cfg.recordMods > 15 || g_cfg.recordVk < 0) {
     int k = GetPrivateProfileIntW(L"OntyTask", L"record_key", 0, ini.c_str());
     if (k < 0 || k > 3)
@@ -288,18 +297,25 @@ void ConfigLoad() {
     g_cfg.recordVk = vk[k];
   }
   if (g_cfg.playMods < 0 || g_cfg.playMods > 15 || g_cfg.playVk < 0) {
-    int k = GetPrivateProfileIntW(L"OntyTask", L"play_key", 0, ini.c_str());
-    if (k < 0 || k > 3)
-      k = 0;
-    static const int mods[4] = {7, 0, 0, 0};
-    static const int vk[4] = {0x50, VK_SNAPSHOT, VK_F8, VK_F12};
-    g_cfg.playMods = mods[k];
-    g_cfg.playVk = vk[k];
+    // OntyTask defaults: F10 plays, F12 stops.
+    g_cfg.playMods = 0;
+    g_cfg.playVk = VK_F10;
   }
   if (g_cfg.recordVk == g_cfg.playVk && g_cfg.recordMods == g_cfg.playMods) {
-    g_cfg.playMods = 7;
-    g_cfg.playVk = 0x50;
+    g_cfg.playMods = 0;
+    g_cfg.playVk = VK_F10;
   }
+  if ((g_cfg.stopMods == g_cfg.recordMods && g_cfg.stopVk == g_cfg.recordVk) ||
+      (g_cfg.stopMods == g_cfg.playMods && g_cfg.stopVk == g_cfg.playVk)) {
+    g_cfg.stopMods = 0;
+    g_cfg.stopVk = VK_F12;
+  }
+  g_cfg.filesExpanded =
+      GetPrivateProfileIntW(L"OntyTask", L"files_expanded", 1, ini.c_str());
+  g_cfg.libScroll =
+      GetPrivateProfileIntW(L"OntyTask", L"library_scroll", 0, ini.c_str());
+  if (g_cfg.libScroll < 0)
+    g_cfg.libScroll = 0;
   g_recentFiles.clear();
   for (int i = 0; i < 8; i++) {
     wchar_t rk[16], rv[MAX_PATH];
@@ -383,6 +399,10 @@ void ConfigSave() {
   w(L"record_vk", g_cfg.recordVk);
   w(L"play_mods", g_cfg.playMods);
   w(L"play_vk", g_cfg.playVk);
+  w(L"stop_mods", g_cfg.stopMods);
+  w(L"stop_vk", g_cfg.stopVk);
+  w(L"files_expanded", g_cfg.filesExpanded);
+  w(L"library_scroll", g_cfg.libScroll);
   WritePrivateProfileStringW(L"OntyTask", L"record_key", nullptr, ini.c_str());
   WritePrivateProfileStringW(L"OntyTask", L"play_key", nullptr, ini.c_str());
   WritePrivateProfileSectionW(L"Recent", L"", ini.c_str());

@@ -44,6 +44,13 @@ static double g_lastMoveMs = 0;
 static double g_lastEventMs = 0;
 static std::atomic<bool> g_stopPending{false};
 static std::thread g_deltaTh;
+static int g_playDesiredLoops = 1;
+static bool g_playDesiredContinuous = false;
+static int g_playDesiredLoopDelay = 0;
+static std::atomic<int> g_playActiveLoops{1};
+static std::atomic<bool> g_playActiveContinuous{false};
+static std::atomic<int> g_playActiveLoopDelay{0};
+static std::atomic<double> g_playActiveSpeed{1.0};
 
 static bool ModOk(int mods, int bit, int vk) {
   bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -170,6 +177,59 @@ static void PreciseSleepMs(double ms) {
     else
       Sleep(0);
   }
+}
+
+// All synthetic input goes through SendInput so it is visible to normal desktop
+// applications as well as Raw Input consumers. mouse_event is only a last
+// resort for legacy drivers; it is never used for absolute positioning.
+static bool InjectMouse(DWORD flags, LONG dx, LONG dy, DWORD data) {
+  INPUT in = {};
+  in.type = INPUT_MOUSE;
+  in.mi.dx = dx;
+  in.mi.dy = dy;
+  in.mi.mouseData = data;
+  in.mi.dwFlags = flags;
+  if (SendInput(1, &in, sizeof(in)) == 1)
+    return true;
+  mouse_event(flags, (DWORD)dx, (DWORD)dy, data, 0);
+  return false;
+}
+
+static bool MoveCursorAbs(int x, int y) {
+  if (SetCursorPos(x, y))
+    return true;
+  int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (vw < 2)
+    vw = 2;
+  if (vh < 2)
+    vh = 2;
+  LONG nx = (LONG)((LONGLONG)(x - vx) * 65535 / (vw - 1));
+  LONG ny = (LONG)((LONGLONG)(y - vy) * 65535 / (vh - 1));
+  INPUT in = {};
+  in.type = INPUT_MOUSE;
+  in.mi.dx = nx;
+  in.mi.dy = ny;
+  in.mi.dwFlags =
+      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  return SendInput(1, &in, sizeof(in)) == 1;
+}
+
+static bool InjectKey(BYTE vk, bool down, DWORD flags) {
+  BYTE scan = (BYTE)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+  DWORD keyFlags = (flags & KEYEVENTF_EXTENDEDKEY) |
+                   (down ? 0 : KEYEVENTF_KEYUP);
+  INPUT in = {};
+  in.type = INPUT_KEYBOARD;
+  in.ki.wVk = vk;
+  in.ki.wScan = scan;
+  in.ki.dwFlags = keyFlags;
+  if (SendInput(1, &in, sizeof(in)) == 1)
+    return true;
+  keybd_event(vk, scan, keyFlags, 0);
+  return false;
 }
 
 void Engine_InitRawInput() {
@@ -334,6 +394,14 @@ static bool IsAppHotkeyKey(BYTE vk) {
     g_stopHotkeyVk = vk;
     return true;
   }
+  if (g_cfg.stopVk && vk == (BYTE)g_cfg.stopVk &&
+      ModsDown(g_cfg.stopMods)) {
+    g_stopHotkeySeen = true;
+    g_stopHotkeyTick = GetTickCount();
+    g_stopHotkeyMods = g_cfg.stopMods;
+    g_stopHotkeyVk = vk;
+    return true;
+  }
   return false;
 }
 
@@ -361,8 +429,10 @@ static LRESULT CALLBACK RecKbProc(int code, WPARAM w, LPARAM l) {
   if (code >= 0 && g_state.load() == ST_REC && !g_stopPending.load()) {
     KBDLLHOOKSTRUCT *p = (KBDLLHOOKSTRUCT *)l;
     bool up = (p->flags & LLKHF_UP) != 0;
+#ifndef ONTYTASK_ALLOW_INJECTED_RECORD
     if (p->flags & LLKHF_INJECTED)
       return CallNextHookEx(nullptr, code, w, l);
+#endif
     BYTE vk = (BYTE)(p->vkCode & 0xFF);
 
     if (g_recIgnore[vk]) {
@@ -421,15 +491,21 @@ static bool IsOnRecButton(POINT pt) {
     return false;
   POINT cpt = pt;
   ScreenToClient(g_hwnd, &cpt);
-  RECT recTile = {2 * 50, 30, 3 * 50, 30 + 45};
-  return PtInRect(&recTile, cpt);
+  if (g_cfg.uiScale <= 0)
+    return false;
+  LONG rx = MulDiv(cpt.x, 100, g_cfg.uiScale);
+  LONG ry = MulDiv(cpt.y, 100, g_cfg.uiScale);
+  RECT recTile = {150, 30, 225, 75};
+  return PtInRect(&recTile, POINT{rx, ry});
 }
 
 static LRESULT CALLBACK RecMsProc(int code, WPARAM w, LPARAM l) {
   if (code >= 0 && g_state.load() == ST_REC && !g_stopPending.load()) {
     MSLLHOOKSTRUCT *p = (MSLLHOOKSTRUCT *)l;
+#ifndef ONTYTASK_ALLOW_INJECTED_RECORD
     if (p->flags & LLMHF_INJECTED)
       return CallNextHookEx(nullptr, code, w, l);
+#endif
     UINT msg = (UINT)w;
 
     if (msg == WM_MOUSEMOVE) {
@@ -720,19 +796,19 @@ static void BtnDown(int btn) {
     g_playBtnDown[btn] = true;
   switch (btn) {
   case 0:
-    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
     break;
   case 1:
-    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0);
     break;
   case 2:
-    mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0);
     break;
   case 3:
-    mouse_event(MOUSEEVENTF_XDOWN, 0, 0, XBUTTON1, 0);
+    InjectMouse(MOUSEEVENTF_XDOWN, 0, 0, XBUTTON1);
     break;
   default:
-    mouse_event(MOUSEEVENTF_XDOWN, 0, 0, XBUTTON2, 0);
+    InjectMouse(MOUSEEVENTF_XDOWN, 0, 0, XBUTTON2);
     break;
   }
 }
@@ -742,19 +818,19 @@ static void BtnUp(int btn) {
     g_playBtnDown[btn] = false;
   switch (btn) {
   case 0:
-    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
     break;
   case 1:
-    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_RIGHTUP, 0, 0, 0);
     break;
   case 2:
-    mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0);
+    InjectMouse(MOUSEEVENTF_MIDDLEUP, 0, 0, 0);
     break;
   case 3:
-    mouse_event(MOUSEEVENTF_XUP, 0, 0, XBUTTON1, 0);
+    InjectMouse(MOUSEEVENTF_XUP, 0, 0, XBUTTON1);
     break;
   default:
-    mouse_event(MOUSEEVENTF_XUP, 0, 0, XBUTTON2, 0);
+    InjectMouse(MOUSEEVENTF_XUP, 0, 0, XBUTTON2);
     break;
   }
 }
@@ -766,10 +842,7 @@ static void SendKey(BYTE vk, bool down, DWORD flags) {
     g_playModDown[1] = down;
   else if (vk == VK_MENU)
     g_playModDown[2] = down;
-  BYTE scan = (BYTE)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-  keybd_event(vk, scan,
-              (flags & KEYEVENTF_EXTENDEDKEY) | (down ? 0 : KEYEVENTF_KEYUP),
-              0);
+  InjectKey(vk, down, flags);
 }
 
 static void ReleaseAll() {
@@ -810,6 +883,8 @@ bool Engine_PanicKeyDown() {
     if (HotkeyDown(g_cfg.panicKeyMods[i], g_cfg.panicKeyVk[i]))
       return true;
   }
+  if (g_cfg.stopVk && HotkeyDown(g_cfg.stopMods, g_cfg.stopVk))
+    return true;
   return false;
 }
 
@@ -819,9 +894,31 @@ static bool CheckPanic() {
   return Engine_PanicKeyDown();
 }
 
+// Legacy macros did not store the starting coordinate of a relative move.
+// Find the absolute cursor position of the action that ends this movement so
+// playback can anchor the recorded shape and land exactly on the click point.
+static bool NextAbsoluteCursorPos(size_t from, LONG &x, LONG &y) {
+  for (size_t j = from + 1; j < g_events.size(); j++) {
+    const MAc &n = g_events[j];
+    if (n.type == A_MOVE)
+      return false;
+    if ((n.x != 0 || n.y != 0) &&
+        (n.type == A_MD || n.type == A_MU || n.type == A_WH)) {
+      x = n.x;
+      y = n.y;
+      return true;
+    }
+  }
+  return false;
+}
+
 static DWORD WINAPI PlayProc(LPVOID) {
-  int total = g_cfg.continuous ? INT_MAX : (g_cfg.loops < 1 ? 1 : g_cfg.loops);
-  double f = DelayFactor();
+  bool continuous = g_playActiveContinuous.load();
+  int total = continuous ? INT_MAX
+                         : (g_playActiveLoops.load() < 1 ? 1
+                                                         : g_playActiveLoops.load());
+  int loopDelay = g_playActiveLoopDelay.load();
+  double f = g_playActiveSpeed.load();
   for (int lp = 0; lp < total; lp++) {
     g_playLoop = lp;
     double base = NowMs();
@@ -831,13 +928,8 @@ static DWORD WINAPI PlayProc(LPVOID) {
       if (remain > 0.0 && f > 0.0)
         PreciseSleepMs(remain);
     };
-    for (const MAc &a : g_events) {
-      if (a.x != 0 || a.y != 0) {
-        SetCursorPos(a.x, a.y);
-        break;
-      }
-    }
-    for (const MAc &a : g_events) {
+    for (size_t ei = 0; ei < g_events.size(); ei++) {
+      const MAc &a = g_events[ei];
       if (CheckPanic())
         goto done;
       switch (a.type) {
@@ -849,21 +941,69 @@ static DWORD WINAPI PlayProc(LPVOID) {
           waitDue();
         }
         if (a.x != 0 || a.y != 0) {
-          SetCursorPos(a.x, a.y);
+          MoveCursorAbs(a.x, a.y);
         }
         if (a.mDown && !BtnIsDown(a.btn)) {
           BtnDown(a.btn);
         }
-        for (size_t i = 0; i < a.path.size(); i++) {
-          if (CheckPanic())
-            goto done;
-          WORD sd = i < a.pdelays.size() ? a.pdelays[i] : 15;
-          due += sd;
-          waitDue();
-          SHORT dx = (SHORT)a.path[i].first;
-          SHORT dy = (SHORT)a.path[i].second;
-          mouse_event(MOUSEEVENTF_MOVE, (DWORD)(int16_t)dx, (DWORD)(int16_t)dy,
-                      0, 0);
+        LONG endX = 0, endY = 0;
+        bool heldButton =
+            a.mDown || BtnIsDown(0) || BtnIsDown(1) || BtnIsDown(2) ||
+            BtnIsDown(3) || BtnIsDown(4);
+        bool legacyPath = a.relative && a.x == 0 && a.y == 0 && !heldButton &&
+                          NextAbsoluteCursorPos(ei, endX, endY);
+        if (legacyPath) {
+          POINT start = {};
+          GetCursorPos(&start);
+          long long sumX = 0, sumY = 0;
+          double totalLen = 0.0;
+          for (const auto &pp : a.path) {
+            SHORT dx = (SHORT)pp.first;
+            SHORT dy = (SHORT)pp.second;
+            sumX += dx;
+            sumY += dy;
+            totalLen += std::sqrt((double)dx * dx + (double)dy * dy);
+          }
+          const double errX = (double)endX - ((double)start.x + (double)sumX);
+          const double errY = (double)endY - ((double)start.y + (double)sumY);
+          long long cumX = 0, cumY = 0;
+          double cumLen = 0.0;
+          for (size_t i = 0; i < a.path.size(); i++) {
+            if (CheckPanic())
+              goto done;
+            WORD sd = i < a.pdelays.size() ? a.pdelays[i] : 15;
+            due += sd;
+            waitDue();
+            SHORT dx = (SHORT)a.path[i].first;
+            SHORT dy = (SHORT)a.path[i].second;
+            cumX += dx;
+            cumY += dy;
+            cumLen += std::sqrt((double)dx * dx + (double)dy * dy);
+            double progress =
+                totalLen > 0.0
+                    ? cumLen / totalLen
+                    : (double)(i + 1) / (double)a.path.size();
+            double px =
+                (double)start.x + (double)cumX + errX * progress;
+            double py =
+                (double)start.y + (double)cumY + errY * progress;
+            if (i + 1 == a.path.size()) {
+              px = (double)endX;
+              py = (double)endY;
+            }
+            MoveCursorAbs((int)std::llround(px), (int)std::llround(py));
+          }
+        } else {
+          for (size_t i = 0; i < a.path.size(); i++) {
+            if (CheckPanic())
+              goto done;
+            WORD sd = i < a.pdelays.size() ? a.pdelays[i] : 15;
+            due += sd;
+            waitDue();
+            SHORT dx = (SHORT)a.path[i].first;
+            SHORT dy = (SHORT)a.path[i].second;
+            InjectMouse(MOUSEEVENTF_MOVE, (LONG)dx, (LONG)dy, 0);
+          }
         }
         if (a.mUp && BtnIsDown(a.btn)) {
           due += 10;
@@ -876,14 +1016,14 @@ static DWORD WINAPI PlayProc(LPVOID) {
         due += a.delay;
         waitDue();
         if (a.x != 0 || a.y != 0)
-          SetCursorPos(a.x, a.y);
+          MoveCursorAbs(a.x, a.y);
         BtnDown(a.btn);
         break;
       case A_MU:
         due += a.delay;
         waitDue();
         if (a.x != 0 || a.y != 0)
-          SetCursorPos(a.x, a.y);
+          MoveCursorAbs(a.x, a.y);
         BtnUp(a.btn);
         break;
       case A_KD:
@@ -900,13 +1040,13 @@ static DWORD WINAPI PlayProc(LPVOID) {
         due += a.delay;
         waitDue();
         if (a.x != 0 || a.y != 0)
-          SetCursorPos(a.x, a.y);
-        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)(int)a.wheel, 0);
+          MoveCursorAbs(a.x, a.y);
+        InjectMouse(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)(int)a.wheel);
         break;
       }
     }
-    if (lp + 1 < total && g_cfg.loopDelay > 0) {
-      double end = NowMs() + g_cfg.loopDelay;
+    if (lp + 1 < total && loopDelay > 0) {
+      double end = NowMs() + loopDelay;
       while (NowMs() < end) {
         if (CheckPanic())
           goto done;
@@ -949,6 +1089,10 @@ bool Engine_Play() {
   g_playStop = false;
   g_playStopped = false;
   g_mouseMovedDuringPlay = false;
+  g_playActiveLoops = g_playDesiredLoops < 1 ? 1 : g_playDesiredLoops;
+  g_playActiveContinuous = g_playDesiredContinuous;
+  g_playActiveLoopDelay = g_playDesiredLoopDelay < 0 ? 0 : g_playDesiredLoopDelay;
+  g_playActiveSpeed = DelayFactor();
   g_playLoop = 0;
   g_state = ST_PLAY;
   g_startTick = GetTickCount();
@@ -976,6 +1120,16 @@ void Engine_PlayStop() {
   }
 }
 
+void Engine_SetPlaybackProfile(int loops, bool continuous, int loopDelayMs) {
+  g_playDesiredLoops = loops < 1 ? 1 : loops;
+  g_playDesiredContinuous = continuous;
+  g_playDesiredLoopDelay = loopDelayMs < 0 ? 0 : loopDelayMs;
+}
+
+int Engine_PlayLoops() { return g_playActiveLoops.load(); }
+
+bool Engine_PlayContinuous() { return g_playActiveContinuous.load(); }
+
 static double ActionDurationMs(const MAc &a) {
   if (a.type == A_MOVE) {
     if (a.path.empty())
@@ -998,11 +1152,12 @@ static double LoopDurationMs() {
 }
 
 static double PlaybackDurationMs() {
-  if (g_cfg.continuous)
+  if (g_playActiveContinuous.load())
     return -1.0;
-  int loops = g_cfg.loops < 1 ? 1 : g_cfg.loops;
-  double loopMs = LoopDurationMs() * DelayFactor();
-  return loopMs * (double)loops + (double)g_cfg.loopDelay * (double)(loops - 1);
+  int loops = g_playActiveLoops.load() < 1 ? 1 : g_playActiveLoops.load();
+  double loopMs = LoopDurationMs() * g_playActiveSpeed.load();
+  return loopMs * (double)loops +
+         (double)g_playActiveLoopDelay.load() * (double)(loops - 1);
 }
 
 double Engine_PlayProgress() {
@@ -1021,7 +1176,7 @@ double Engine_PlayProgress() {
 }
 
 double Engine_PlayEtaMs() {
-  if (g_state.load() != ST_PLAY || g_cfg.continuous)
+  if (g_state.load() != ST_PLAY || g_playActiveContinuous.load())
     return -1.0;
   double total = PlaybackDurationMs();
   if (total <= 0.0)
@@ -1121,13 +1276,15 @@ bool Engine_ToJson(std::string &outJson) {
       s += b;
       break;
     case A_WH:
-      sprintf_s(b, "{\"t\":%lu,\"e\":\"wh\",\"d\":%d}%s", a.delay, (int)a.wheel,
-                tail.c_str());
+      sprintf_s(b,
+                "{\"t\":%lu,\"e\":\"wh\",\"x\":%ld,\"y\":%ld,\"d\":%d}%s",
+                a.delay, a.x, a.y, (int)a.wheel, tail.c_str());
       s += b;
       break;
     default: {
-      sprintf_s(b, "{\"t\":%lu,\"e\":\"mv\",\"rel\":%u,\"p\":[", a.delay,
-                a.relative ? 1u : 0u);
+      sprintf_s(b,
+                "{\"t\":%lu,\"e\":\"mv\",\"rel\":%u,\"x\":%ld,\"y\":%ld,\"p\":[",
+                a.delay, a.relative ? 1u : 0u, a.x, a.y);
       s += b;
       for (size_t k = 0; k < a.path.size(); k++) {
         sprintf_s(b, "[%u,%u,%u]%s", a.path[k].first, a.path[k].second,

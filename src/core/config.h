@@ -11,7 +11,7 @@ struct Config {
   int loopDelay;
   int recordCountdown;
   int playCountdown;
-  int recordMods, recordVk, playMods, playVk;
+  int recordMods, recordVk, playMods, playVk, stopMods, stopVk;
   int theme, lang, statusbarTop, autoupdate, trayIcon, uiIcon;
   std::wstring themeFile;
   int accent;
@@ -34,6 +34,8 @@ struct Config {
   int clickJitter, clickLimit, clickTimeLimit, clickJiggle;
   int clickHoldKeyMods, clickHoldKeyVk;
   int clickHoldMouse;
+  int filesExpanded;
+  int libScroll;
 };
 
 extern Config g_cfg;

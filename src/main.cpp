@@ -11,7 +11,10 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <algorithm>
+#include <cstdarg>
 #include <string>
+#include <ctime>
 #include <uxtheme.h>
 #include <vector>
 #include <windows.h>
@@ -34,7 +37,42 @@
 #define WM_IN_OK (WM_APP + 20)
 #define WM_IN_CANCEL (WM_APP + 21)
 
-enum { HK_ID_REC = 1, HK_ID_PLAY = 2 };
+// QA builds run next to an installed/running release without taking over its
+// single-instance mutex, window class, or desktop session.
+#ifdef ONTYTASK_QA_BUILD
+static const wchar_t MAIN_WND_CLASS[] = L"OntyTaskMainQA";
+static const wchar_t MAIN_MUTEX_NAME[] = L"OntyTaskQA.SingleInstance";
+#else
+static const wchar_t MAIN_WND_CLASS[] = L"OntyTaskMain";
+static const wchar_t MAIN_MUTEX_NAME[] = L"OntyTask.SingleInstance";
+#endif
+
+#ifdef ONTYTASK_DEBUG_UI
+static void UiDbg(const char *fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n < 0)
+    return;
+  wchar_t tmp[MAX_PATH] = L"";
+  GetTempPathW(MAX_PATH, tmp);
+  std::wstring path = std::wstring(tmp) + L"ontytask-ui.log";
+  HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    WriteFile(h, buf, (DWORD)n, &written, nullptr);
+    CloseHandle(h);
+  }
+}
+#define UI_DBG(...) UiDbg(__VA_ARGS__)
+#else
+#define UI_DBG(...) ((void)0)
+#endif
+
+enum { HK_ID_REC = 1, HK_ID_PLAY = 2, HK_ID_STOP = 3 };
 
 enum {
   IDM_REC = 100,
@@ -153,17 +191,42 @@ enum {
   IDM_PANIC_REMOVE_0 = 231 + MAX_PANIC_KEYS,
   IDM_RECENT_0 = 1700,
   IDM_RECENT_7 = 1707,
-  IDM_RECENT_CLEAR = 1708
+  IDM_RECENT_CLEAR = 1708,
+  IDM_STOP_HOTKEY = 1800,
+  IDM_HKS0 = 1801,
+  IDM_LIB_PLAY_THIS = 1810,
+  IDM_LIB_PLAY_CHECKED,
+  IDM_LIB_TOGGLE_CHECK,
+  IDM_LIB_ONLY_CHECK,
+  IDM_LIB_CHECK_ALL,
+  IDM_LIB_UNCHECK_ALL,
+  IDM_LIB_LOOP_1,
+  IDM_LIB_LOOP_2,
+  IDM_LIB_LOOP_3,
+  IDM_LIB_LOOP_5,
+  IDM_LIB_LOOP_10,
+  IDM_LIB_LOOP_CUSTOM,
+  IDM_LIB_LOOP_FOREVER,
+  IDM_LIB_DELETE,
+  IDM_LIB_REVEAL,
+  IDM_LIB_REFRESH,
+  IDM_LIB_IMPORT,
+  IDM_LIB_FOLDER
 };
 
-static const int WIN_W = 250, TB_H = 30, TOOL_H = 45, STATUS_H = 24, TILES = 5,
+static const int WIN_W = 375, TB_H = 30, TOOL_H = 45, STATUS_H = 24, TILES = 5,
                  TILE_W = WIN_W / TILES;
 static const int WIN_H = TB_H + TOOL_H + STATUS_H;
+static const int LIB_HEADER_H = 24, LIB_ROW_H = 34, LIB_ROW_PAD = 3;
+static const int LIB_MIN_H = LIB_ROW_H * 5 / 2;
+static const int LIB_MAX_H = LIB_ROW_H * 13 / 2;
+static const int LIB_MAX_ROWS = (LIB_MAX_H - 2 * LIB_ROW_PAD) / LIB_ROW_H;
+static const int BODY_FONT_PT = 6;
 
 static int UiPx(int v) { return MulDiv(v, g_cfg.uiScale, 100); }
 static int UiUnscale(int v) { return MulDiv(v, 100, g_cfg.uiScale); }
-static const int CLICK_H = 60;
-static const int CFG_ROW_H = CLICK_H / 2;
+static const int CFG_ROW_H = 44;
+static const int CLICK_H = 2 * CFG_ROW_H;
 
 static const wchar_t GLYPH_OPEN = 0xE8E5, GLYPH_SAVE = 0xE74E, GLYPH_REC = 0,
                      GLYPH_STOP = 0xE71A, GLYPH_PLAY = 0xE768;
@@ -186,15 +249,28 @@ static bool g_closeAfterPlay = false;
 static bool g_clickPrev = false;
 static int g_recCountdown = 0;
 static int g_playCountdown = 0;
+static std::vector<std::wstring> g_playQueue;
+static size_t g_playQueueIndex = 0;
+static bool g_queueActive = false;
+static bool g_queuePending = false;
+static bool g_queueStopRequested = false;
+static bool g_queueAllDone = false;
 
 static void DoCmd(int id);
 static void TrayIconRefresh();
 static bool InputDialog(const wchar_t *prompt, int init, int minv, int maxv,
                         int &out);
 static void ShowAbout();
+static int LibHeaderH();
+static int LibRowsTarget();
+static void UpdateExtraTarget();
+static void EnsureUiTimer();
+static void StopRecordingAndSave();
+static void StopPlaybackAndQueue();
+static void StopClicker(bool userAction);
 
 static int StatusH() { return STATUS_H; }
-static int WinBaseH() { return TB_H + TOOL_H + STATUS_H; }
+static int WinBaseH() { return TB_H + TOOL_H + LibHeaderH() + STATUS_H; }
 
 static int ClientH() {
   if (g_hwnd) {
@@ -324,6 +400,23 @@ static Gdiplus::StringFormat &SfVC() {
   return f;
 }
 
+static Gdiplus::StringFormat &SfEllL() {
+  static Gdiplus::StringFormat f;
+  f.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+  f.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+  f.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+  return f;
+}
+
+static Gdiplus::StringFormat &SfEllR() {
+  static Gdiplus::StringFormat f;
+  f.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+  f.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+  f.SetAlignment(Gdiplus::StringAlignmentFar);
+  f.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+  return f;
+}
+
 static void FmtMmSs(wchar_t *b, size_t n, DWORD ms);
 static bool InputDialog(const wchar_t *prompt, int init, int minv, int maxv,
                         int &out);
@@ -345,6 +438,448 @@ static std::wstring CleanPath(std::wstring p) {
          (p.back() == L' ' || p.back() == L'\"' || p.back() == L'\''))
     p.pop_back();
   return p;
+}
+
+struct LibItem {
+  std::wstring path;
+  bool checked = false;
+  int loops = 1;
+  bool continuous = false;
+};
+
+static std::vector<LibItem> g_library;
+static bool g_libLoaded = false;
+static int g_libHoverHeader = -1, g_libHoverRow = -1, g_libHoverCheck = -1;
+static int g_libPressHeader = -1, g_libPressRow = -1, g_libPressCheck = -1;
+
+static std::wstring ExeDirPath() {
+  wchar_t p[MAX_PATH] = L"";
+  GetModuleFileNameW(nullptr, p, MAX_PATH);
+  wchar_t *s = wcsrchr(p, L'\\');
+  if (s)
+    *s = 0;
+  return p;
+}
+
+static std::wstring LibDir() {
+  std::wstring d = ExeDirPath() + L"\\recordings";
+  CreateDirectoryW(d.c_str(), nullptr);
+  return d;
+}
+
+static std::wstring LibIniPath() { return LibDir() + L"\\library.ini"; }
+
+static bool EndsWithOntY(const std::wstring &s) {
+  const wchar_t ext[] = L".onty";
+  size_t n = wcslen(ext);
+  return s.size() > n &&
+         _wcsicmp(s.c_str() + s.size() - n, ext) == 0;
+}
+
+static std::wstring FileStemOnly(const std::wstring &p) {
+  std::wstring name = FileNameOnly(p);
+  size_t dot = name.rfind(L'.');
+  if (dot != std::wstring::npos && dot > 0)
+    name.resize(dot);
+  return name;
+}
+
+static int LibHeaderH() { return ClickerMode() ? 0 : LIB_HEADER_H; }
+
+static int LibContentH() {
+  return (int)g_library.size() * LIB_ROW_H + 2 * LIB_ROW_PAD;
+}
+
+static int LibRowsTarget() {
+  if (ClickerMode() || !g_cfg.filesExpanded)
+    return 0;
+  return (std::max)(LIB_MIN_H, (std::min)(LibContentH(), LIB_MAX_H));
+}
+
+static int LibMaxScroll() {
+  int content = LibContentH();
+  int view = LibRowsTarget();
+  if (content <= view)
+    return 0;
+  return (content - view + LIB_ROW_H - 1) / LIB_ROW_H;
+}
+
+static RECT LibHeaderRect() {
+  RECT r = {0, TB_H + TOOL_H, WIN_W, TB_H + TOOL_H + LIB_HEADER_H};
+  return r;
+}
+
+static RECT LibRowRect(int vis) {
+  int top = TB_H + TOOL_H + LIB_HEADER_H + LIB_ROW_PAD + vis * LIB_ROW_H;
+  RECT r = {4, top, WIN_W - 8, top + LIB_ROW_H};
+  return r;
+}
+
+static RECT LibCheckRect(int vis) {
+  RECT r = LibRowRect(vis);
+  r.left += 5;
+  r.right = r.left + 15;
+  r.top += 9;
+  r.bottom -= 9;
+  return r;
+}
+
+static int LibRowAt(POINT pt) {
+  if (ClickerMode() || !g_cfg.filesExpanded || g_library.empty())
+    return -1;
+  int viewTop = TB_H + TOOL_H + LIB_HEADER_H;
+  int view = LibRowsTarget();
+  int innerTop = viewTop + LIB_ROW_PAD;
+  if (pt.y < innerTop || pt.y >= viewTop + view)
+    return -1;
+  int scroll = (std::min)(g_cfg.libScroll, LibMaxScroll());
+  if (scroll < 0)
+    scroll = 0;
+  int rel = (pt.y - innerTop) / LIB_ROW_H;
+  int idx = scroll + rel;
+  return idx < (int)g_library.size() ? idx : -1;
+}
+
+static bool LibHeaderAt(POINT pt) {
+  if (ClickerMode())
+    return false;
+  RECT r = LibHeaderRect();
+  return PtInRect(&r, pt) != FALSE;
+}
+
+static int LibCheckAt(POINT pt) {
+  int ridx = LibRowAt(pt);
+  if (ridx < 0)
+    return -1;
+  int scroll = (std::min)(g_cfg.libScroll, LibMaxScroll());
+  if (scroll < 0)
+    scroll = 0;
+  RECT r = LibCheckRect(ridx - scroll);
+  return PtInRect(&r, pt) ? ridx : -1;
+}
+
+static std::wstring MakeUniqueLibPath(const std::wstring &desiredName) {
+  std::wstring dir = LibDir();
+  std::wstring stem = FileStemOnly(desiredName);
+  std::wstring ext = L".onty";
+  for (int n = 0; n < 10000; n++) {
+    std::wstring name = stem + (n == 0 ? L"" : (L"_" + std::to_wstring(n + 1))) +
+                        ext;
+    std::wstring full = dir + L"\\" + name;
+    if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES)
+      return full;
+  }
+  wchar_t fallback[64];
+  swprintf_s(fallback, L"recording_%lu.onty", GetTickCount());
+  return dir + L"\\" + fallback;
+}
+
+// Profile APIs preserve UTF-16 only when the file already starts with a
+// Unicode BOM. Create the library metadata as UTF-16LE up front so recording
+// names survive on systems whose ANSI code page cannot represent them.
+static void LibEnsureIniFile() {
+  std::wstring ini = LibIniPath();
+  if (GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES)
+    return;
+  HANDLE h = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return;
+  const BYTE bom[2] = {0xFF, 0xFE};
+  const wchar_t header[] = L"[Library]\r\n";
+  DWORD written = 0;
+  WriteFile(h, bom, sizeof(bom), &written, nullptr);
+  WriteFile(h, header, (DWORD)(sizeof(header) - sizeof(wchar_t)), &written,
+            nullptr);
+  CloseHandle(h);
+}
+
+static void LibSave() {
+  LibEnsureIniFile();
+  std::wstring ini = LibIniPath();
+  WritePrivateProfileSectionW(L"Library", L"", ini.c_str());
+  wchar_t b[32];
+  swprintf_s(b, L"%d", (int)g_library.size());
+  WritePrivateProfileStringW(L"Library", L"count", b, ini.c_str());
+  for (int i = 0; i < (int)g_library.size(); i++) {
+    wchar_t key[32];
+    swprintf_s(key, L"name_%d", i);
+    WritePrivateProfileStringW(L"Library", key,
+                               FileNameOnly(g_library[i].path).c_str(),
+                               ini.c_str());
+    swprintf_s(key, L"checked_%d", i);
+    swprintf_s(b, L"%d", g_library[i].checked ? 1 : 0);
+    WritePrivateProfileStringW(L"Library", key, b, ini.c_str());
+    swprintf_s(key, L"loops_%d", i);
+    swprintf_s(b, L"%d", g_library[i].loops);
+    WritePrivateProfileStringW(L"Library", key, b, ini.c_str());
+    swprintf_s(key, L"continuous_%d", i);
+    swprintf_s(b, L"%d", g_library[i].continuous ? 1 : 0);
+    WritePrivateProfileStringW(L"Library", key, b, ini.c_str());
+  }
+}
+
+static void LibReload() {
+  std::wstring dir = LibDir();
+  struct DiskFile {
+    std::wstring name;
+    ULARGE_INTEGER writeTime;
+  };
+  std::vector<DiskFile> disk;
+  WIN32_FIND_DATAW fd = {};
+  HANDLE h = FindFirstFileW((dir + L"\\*.onty").c_str(), &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        continue;
+      if (!EndsWithOntY(fd.cFileName))
+        continue;
+      DiskFile df;
+      df.name = fd.cFileName;
+      df.writeTime.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+      df.writeTime.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+      disk.push_back(df);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  std::sort(disk.begin(), disk.end(), [](const DiskFile &a, const DiskFile &b) {
+    if (a.writeTime.QuadPart != b.writeTime.QuadPart)
+      return a.writeTime.QuadPart > b.writeTime.QuadPart;
+    return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+  });
+
+  std::wstring ini = LibIniPath();
+  int savedCount =
+      GetPrivateProfileIntW(L"Library", L"count", 0, ini.c_str());
+  if (savedCount < 0)
+    savedCount = 0;
+  if (savedCount > 10000)
+    savedCount = 10000;
+  std::vector<LibItem> items;
+  std::vector<std::wstring> used;
+  auto diskHas = [&](const std::wstring &name) {
+    for (const auto &df : disk)
+      if (_wcsicmp(df.name.c_str(), name.c_str()) == 0)
+        return true;
+    return false;
+  };
+  auto alreadyUsed = [&](const std::wstring &name) {
+    for (const auto &un : used)
+      if (_wcsicmp(un.c_str(), name.c_str()) == 0)
+        return true;
+    return false;
+  };
+  for (int i = 0; i < savedCount; i++) {
+    wchar_t key[32], nameBuf[MAX_PATH] = L"";
+    swprintf_s(key, L"name_%d", i);
+    GetPrivateProfileStringW(L"Library", key, L"", nameBuf, MAX_PATH, ini.c_str());
+    std::wstring name = FileNameOnly(nameBuf);
+    if (name.empty() || !EndsWithOntY(name) || !diskHas(name) ||
+        alreadyUsed(name))
+      continue;
+    LibItem it;
+    it.path = dir + L"\\" + name;
+    swprintf_s(key, L"checked_%d", i);
+    it.checked =
+        GetPrivateProfileIntW(L"Library", key, 0, ini.c_str()) != 0;
+    swprintf_s(key, L"loops_%d", i);
+    it.loops = GetPrivateProfileIntW(L"Library", key, 1, ini.c_str());
+    if (it.loops < 1)
+      it.loops = 1;
+    if (it.loops > 99999)
+      it.loops = 99999;
+    swprintf_s(key, L"continuous_%d", i);
+    it.continuous =
+        GetPrivateProfileIntW(L"Library", key, 0, ini.c_str()) != 0;
+    items.push_back(it);
+    used.push_back(name);
+  }
+  for (const auto &df : disk) {
+    if (alreadyUsed(df.name))
+      continue;
+    LibItem it;
+    it.path = dir + L"\\" + df.name;
+    it.checked = false;
+    it.loops = g_cfg.loops < 1 ? 1 : g_cfg.loops;
+    it.continuous = g_cfg.continuous != 0;
+    items.push_back(it);
+    used.push_back(df.name);
+  }
+  g_library.swap(items);
+  g_cfg.libScroll = (std::min)(g_cfg.libScroll, LibMaxScroll());
+  g_libLoaded = true;
+  LibSave();
+}
+
+static void LibEnsureLoaded() {
+  if (!g_libLoaded)
+    LibReload();
+}
+
+static void LibRefresh() {
+  g_libLoaded = false;
+  LibReload();
+  UpdateExtraTarget();
+  InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void LibRegisterRecording(const std::wstring &path, bool checkOnlyNew) {
+  LibEnsureLoaded();
+  if (checkOnlyNew) {
+    for (auto &it : g_library)
+      it.checked = false;
+  }
+  LibItem it;
+  it.path = path;
+  it.checked = true;
+  it.loops = g_cfg.loops < 1 ? 1 : g_cfg.loops;
+  it.continuous = g_cfg.continuous != 0;
+  g_library.insert(g_library.begin(), it);
+  g_cfg.libScroll = 0;
+  LibSave();
+  UpdateExtraTarget();
+  EnsureUiTimer();
+}
+
+static bool LibraryAutoSaveRecording() {
+  if (g_events.empty())
+    return false;
+  SYSTEMTIME st = {};
+  GetLocalTime(&st);
+  wchar_t name[96];
+  swprintf_s(name, L"录制_%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth,
+             st.wDay, st.wHour, st.wMinute, st.wSecond);
+  std::wstring path = MakeUniqueLibPath(name);
+  if (!Engine_Save(path.c_str()))
+    return false;
+  g_lastFile = path;
+  g_dirty = false;
+  LibRegisterRecording(path, true);
+  RecentAdd(path);
+  return true;
+}
+
+static void LibraryImportFile(const std::wstring &src) {
+  std::wstring base = FileNameOnly(src);
+  std::wstring stem = FileStemOnly(base);
+  std::wstring dst = MakeUniqueLibPath(stem);
+  if (!CopyFileW(src.c_str(), dst.c_str(), TRUE)) {
+    StatusShow(L(L_ST_INVALID), 2500);
+    return;
+  }
+  LibRegisterRecording(dst, true);
+  StatusShow(L(L_LIB_IMPORT_OK), 2500);
+}
+
+static void LibraryImportDialog() {
+  if (g_state.load() != ST_IDLE)
+    return;
+  std::vector<wchar_t> pathBuf(32768, 0);
+  OPENFILENAMEW o = {};
+  o.lStructSize = sizeof(o);
+  o.hwndOwner = g_hwnd;
+  o.lpstrFilter = L"OntyTask (*.onty)\0*.onty\0All files\0*.*\0";
+  o.lpstrFile = pathBuf.data();
+  o.nMaxFile = (DWORD)pathBuf.size();
+  o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_ALLOWMULTISELECT |
+            OFN_EXPLORER;
+  o.lpstrTitle = L(L_LIB_IMPORT);
+  if (!GetOpenFileNameW(&o))
+    return;
+  const wchar_t *p = pathBuf.data();
+  std::vector<std::wstring> files;
+  std::wstring first = p;
+  p += first.size() + 1;
+  if (*p == 0) {
+    files.push_back(first);
+  } else {
+    std::wstring dir = first;
+    while (*p) {
+      files.push_back(dir + L"\\" + p);
+      p += wcslen(p) + 1;
+    }
+  }
+  for (const auto &f : files) {
+    if (!f.empty())
+      LibraryImportFile(f);
+  }
+}
+
+static bool LibIsLibraryFile(const std::wstring &path) {
+  std::wstring name = FileNameOnly(path);
+  if (name.empty() || name != FileNameOnly((LibDir() + L"\\" + name)))
+    return false;
+  return EndsWithOntY(name);
+}
+
+static void LibDeleteItem(int idx) {
+  if (idx < 0 || idx >= (int)g_library.size() || g_state.load() != ST_IDLE)
+    return;
+  std::wstring name = FileNameOnly(g_library[idx].path);
+  wchar_t prompt[512];
+  swprintf_s(prompt, L(L_LIB_DELETE_CONFIRM), name.c_str());
+  if (UiMessage(g_hwnd, prompt, L(L_APPNAME), UI_YESNO, UI_ICON_WARN) != IDYES)
+    return;
+  std::wstring path = g_library[idx].path;
+  if (!LibIsLibraryFile(path) || !DeleteFileW(path.c_str())) {
+    StatusShow(L(L_SAVEFAIL), 2500);
+    return;
+  }
+  g_library.erase(g_library.begin() + idx);
+  if (_wcsicmp(g_lastFile.c_str(), path.c_str()) == 0) {
+    g_lastFile.clear();
+    g_dirty = !g_events.empty();
+  }
+  g_cfg.libScroll = (std::min)(g_cfg.libScroll, LibMaxScroll());
+  LibSave();
+  UpdateExtraTarget();
+  if (g_library.empty())
+    StatusShow(L(L_LIB_EMPTY), 3000);
+}
+
+static void LibRevealItem(int idx) {
+  if (idx < 0 || idx >= (int)g_library.size())
+    return;
+  std::wstring path = g_library[idx].path;
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    StatusShow(L(L_LIB_NOT_FOUND), 2500);
+    return;
+  }
+  std::wstring args = L"/select,\"" + path + L"\"";
+  ShellExecuteW(g_hwnd, L"open", L"explorer.exe", args.c_str(), nullptr,
+                SW_SHOWNORMAL);
+}
+
+static void LibOpenFolder() {
+  ShellExecuteW(g_hwnd, L"open", LibDir().c_str(), nullptr, nullptr,
+                SW_SHOWNORMAL);
+}
+
+static void LibOpenItem(int idx) {
+  UI_DBG("LibOpenItem idx=%d state=%d size=%d\n", idx, g_state.load(),
+         (int)g_library.size());
+  if (idx < 0 || idx >= (int)g_library.size() || g_state.load() != ST_IDLE)
+    return;
+  std::wstring path = g_library[idx].path;
+  if (Engine_Load(path.c_str())) {
+    g_lastFile = path;
+    g_dirty = false;
+    RecentAdd(path);
+    StatusShow(L(L_ST_LOADED), 2500);
+  } else {
+    StatusShow(L(L_LIB_NOT_FOUND), 2500);
+    LibRefresh();
+  }
+}
+
+static void LibToggleChecked(int idx) {
+  UI_DBG("LibToggleChecked idx=%d state=%d size=%d\n", idx, g_state.load(),
+         (int)g_library.size());
+  if (idx < 0 || idx >= (int)g_library.size() || g_state.load() != ST_IDLE)
+    return;
+  g_library[idx].checked = !g_library[idx].checked;
+  LibSave();
+  InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static std::wstring ClickTargetText() {
@@ -408,10 +943,11 @@ static std::wstring DockStatusText() {
   if (st == ST_PLAY) {
     FmtMmSs(b, 32, GetTickCount() - g_startTick);
     wchar_t b2[64];
-    if (g_cfg.continuous)
+    if (Engine_PlayContinuous())
       swprintf_s(b2, L"PLAY %s \u221E", b);
     else
-      swprintf_s(b2, L"PLAY %s (%d/%d)", b, g_playLoop.load() + 1, g_cfg.loops);
+      swprintf_s(b2, L"PLAY %s (%d/%d)", b, g_playLoop.load() + 1,
+                 Engine_PlayLoops());
     return b2;
   }
   if (Clicker_IsRunning()) {
@@ -427,6 +963,8 @@ static std::wstring DockStatusText() {
 
 static std::wstring ActiveStopKeysText() {
   std::vector<std::wstring> keys;
+  if (g_cfg.stopVk)
+    keys.push_back(FmtHk(g_cfg.stopMods, g_cfg.stopVk));
   if (g_cfg.panicPause)
     keys.push_back(L"Pause");
   if (g_cfg.panicScroll)
@@ -435,9 +973,6 @@ static std::wstring ActiveStopKeysText() {
     keys.push_back(L"Esc");
   for (int i = 0; i < g_cfg.panicKeyCount; i++)
     keys.push_back(FmtHk(g_cfg.panicKeyMods[i], g_cfg.panicKeyVk[i]));
-  if (keys.empty() && g_cfg.playVk) {
-    keys.push_back(FmtHk(g_cfg.playMods, g_cfg.playVk));
-  }
   if (keys.empty()) {
     if (g_cfg.panicMouseMove)
       keys.push_back(L(L_PANIC_MOUSE));
@@ -459,14 +994,18 @@ static std::wstring EngineStatusText() {
   if (st == ST_REC) {
     FmtMmSs(b, 32, GetTickCount() - g_startTick);
     std::wstring hk = FmtHk(g_cfg.recordMods, g_cfg.recordVk);
+    std::wstring stop = g_cfg.stopVk ? FmtHk(g_cfg.stopMods, g_cfg.stopVk)
+                                     : L"";
+    if (!stop.empty())
+      stop += L" / ";
     return std::wstring(L"REC ") + b + L" \u2022 " + L(L_STOP_BIND) + L": " +
-           hk;
+           stop + hk;
   }
   if (st == ST_PLAY) {
     FmtMmSs(b, 32, GetTickCount() - g_startTick);
     wchar_t b2[160];
     std::wstring stopKey = ActiveStopKeysText();
-    if (g_cfg.continuous)
+    if (Engine_PlayContinuous())
       swprintf_s(b2, L"PLAY %s \u221E \u2022 %s: %s", b, L(L_STOP_BIND),
                  stopKey.c_str());
     else {
@@ -475,11 +1014,11 @@ static std::wstring EngineStatusText() {
         wchar_t e[32];
         FmtMmSs(e, 32, (DWORD)(eta + 0.5));
         swprintf_s(b2, L"PLAY %s (%d/%d) %s %s \u2022 %s: %s", b,
-                   g_playLoop.load() + 1, g_cfg.loops, L(L_ETA), e,
+                   g_playLoop.load() + 1, Engine_PlayLoops(), L(L_ETA), e,
                    L(L_STOP_BIND), stopKey.c_str());
       } else
         swprintf_s(b2, L"PLAY %s (%d/%d) \u2022 %s: %s", b,
-                   g_playLoop.load() + 1, g_cfg.loops, L(L_STOP_BIND),
+                   g_playLoop.load() + 1, Engine_PlayLoops(), L(L_STOP_BIND),
                    stopKey.c_str());
     }
     return b2;
@@ -584,6 +1123,13 @@ static void Paint() {
     g.FillRectangle(&fill, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left),
                     (REAL)(r.bottom - r.top));
   }
+  if (!clicker && g_libHoverHeader == 1) {
+    RECT r = LibHeaderRect();
+    Gdiplus::SolidBrush fill(acry ? Gdiplus::Color(70, 60, 60, 60)
+                                  : GdiCol(ThHover()));
+    g.FillRectangle(&fill, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left),
+                    (REAL)(r.bottom - r.top));
+  }
 
   for (int i = 1; i < TILES; i++) {
     if (panelA > 128 && i == 3)
@@ -592,6 +1138,8 @@ static void Paint() {
   }
   hline(0.0f, (REAL)TB_H, (REAL)WIN_W);
   hline(0.0f, (REAL)(TB_H + TOOL_H), (REAL)WIN_W);
+  if (LibHeaderH() > 0)
+    hline(0.0f, (REAL)(TB_H + TOOL_H + LIB_HEADER_H), (REAL)WIN_W);
   vline((REAL)(WIN_W - 24), (REAL)sy, (REAL)STATUS_H);
   vline(23.0f, (REAL)sy, (REAL)STATUS_H);
   if (sy != TB_H + TOOL_H)
@@ -609,7 +1157,7 @@ static void Paint() {
     g.Restore(ss);
   }
 
-  Gdiplus::Font f8(mem, ThFont(8));
+  Gdiplus::Font body(mem, ThFont(BODY_FONT_PT));
   Gdiplus::SolidBrush txt(GdiCol(ThText()));
   Gdiplus::SolidBrush dim(GdiCol(ThDim()));
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -662,7 +1210,7 @@ static void Paint() {
                 FadeOnBg(ThDim(), panelA), 255);
       std::wstring name = L(i == 0 ? L_MODE_ONTY : L_MODE_CLICKER);
       Gdiplus::SolidBrush nb(GdiCol(FadeOnBg(ThText(), panelA)));
-      g.DrawString(name.c_str(), -1, &f8,
+      g.DrawString(name.c_str(), -1, &body,
                    Gdiplus::RectF((REAL)r.left + 17, (REAL)r.top,
                                   (REAL)(r.right - r.left - 40),
                                   (REAL)(r.bottom - r.top)),
@@ -677,6 +1225,115 @@ static void Paint() {
     }
   }
 
+  if (!clicker) {
+    int hy = TB_H + TOOL_H;
+    int hcy = hy + LIB_HEADER_H / 2;
+    RECT hr = LibHeaderRect();
+    DrawGlyph(mem, g, (REAL)hr.left + 11, (REAL)hcy, 9,
+              g_cfg.filesExpanded ? (wchar_t)0xE70E : (wchar_t)0xE70D, ThDim());
+    Gdiplus::Brush &hbrush = txt;
+    g.DrawString(L(L_LIB_TITLE), -1, &body,
+                 Gdiplus::RectF((REAL)hr.left + 23, (REAL)hy, 100.0f,
+                                (REAL)LIB_HEADER_H),
+                 &SfEllL(), &hbrush);
+    int checked = 0;
+    for (const auto &it : g_library)
+      if (it.checked)
+        checked++;
+    wchar_t countBuf[64];
+    swprintf_s(countBuf, L"%d/%d %s", checked, (int)g_library.size(),
+               L(L_LIB_CHECKED));
+    Gdiplus::SolidBrush cb(
+        GdiCol(checked > 0 ? ThAccent() : ThDim()));
+    g.DrawString(countBuf, -1, &body,
+                 Gdiplus::RectF((REAL)hr.left + 110, (REAL)hy,
+                                (REAL)(WIN_W - 118),
+                                (REAL)LIB_HEADER_H),
+                 &SfEllR(), &cb);
+
+    int rowsY = hy + LIB_HEADER_H;
+    int rowsH = LibRowsTarget();
+    int clipBottom = (std::min)(sy, rowsY + rowsH);
+    if (rowsH > 0 && clipBottom > rowsY) {
+      Gdiplus::GraphicsState gs = g.Save();
+      g.SetClip(Gdiplus::RectF(0.0f, (REAL)rowsY, (REAL)WIN_W,
+                               (REAL)(clipBottom - rowsY)));
+      if (g_library.empty()) {
+        g.DrawString(L(L_LIB_EMPTY), -1, &body,
+                     Gdiplus::RectF(16.0f, (REAL)rowsY, (REAL)(WIN_W - 32),
+                                    (REAL)LIB_ROW_H),
+                     &SfEllL(), &dim);
+      } else {
+        int scroll = (std::min)(g_cfg.libScroll, LibMaxScroll());
+        if (scroll < 0)
+          scroll = 0;
+        for (int idx = scroll, v = 0; idx < (int)g_library.size();
+             idx++, v++) {
+          const LibItem &it = g_library[idx];
+          RECT rr = LibRowRect(v);
+          if (rr.top >= rowsY + rowsH)
+            break;
+          if (g_libHoverRow == idx) {
+            Gdiplus::SolidBrush fill(acry ? Gdiplus::Color(70, 60, 60, 60)
+                                          : GdiCol(ThHover()));
+            g.FillRectangle(&fill, (REAL)rr.left, (REAL)rr.top,
+                            (REAL)(rr.right - rr.left),
+                            (REAL)(rr.bottom - rr.top));
+          }
+          bool playingThis =
+              st == ST_PLAY && !g_lastFile.empty() &&
+              _wcsicmp(g_lastFile.c_str(), it.path.c_str()) == 0;
+          RECT cr = LibCheckRect(v);
+          COLORREF boxFill = it.checked ? ThAccent()
+                             : g_libHoverCheck == idx ? ThHover2()
+                                                      : ThBg2();
+          COLORREF boxBorder = it.checked ? ThAccent() : ThBorder();
+          GfxRoundRect(g, cr, GdiCol(boxFill), 3.0f, GdiCol(boxBorder), true);
+          if (it.checked) {
+            DrawGlyph(mem, g, (REAL)(cr.left + cr.right) / 2.0f,
+                      (REAL)(cr.top + cr.bottom) / 2.0f, 8, (wchar_t)0xE73E,
+                      ThBg());
+          }
+          std::wstring name = FileStemOnly(it.path);
+          Gdiplus::SolidBrush nb(
+              GdiCol(playingThis ? ThAccent() : ThText()));
+          g.DrawString(name.c_str(), -1, &body,
+                       Gdiplus::RectF((REAL)rr.left + 25, (REAL)rr.top + 1.0f,
+                                      (REAL)(rr.right - rr.left - 31),
+                                      18.0f),
+                       &SfEllL(), &nb);
+          wchar_t summary[96];
+          if (it.continuous)
+            wcscpy_s(summary, L(L_LIB_FOREVER));
+          else
+            swprintf_s(summary, L"%s %d %s", L(L_PLAY), it.loops,
+                       L(L_LIB_TIMES));
+          Gdiplus::SolidBrush sb(GdiCol(playingThis ? ThAccent() : ThDim()));
+          g.DrawString(summary, -1, &body,
+                       Gdiplus::RectF((REAL)rr.left + 25,
+                                      (REAL)rr.top + 18.0f,
+                                      (REAL)(rr.right - rr.left - 31), 15.0f),
+                       &SfEllL(), &sb);
+        }
+        int maxScroll = LibMaxScroll();
+        if (maxScroll > 0) {
+          REAL trackTop = (REAL)(rowsY + LIB_ROW_PAD);
+          REAL trackH = (REAL)(rowsH - 2 * LIB_ROW_PAD);
+          Gdiplus::SolidBrush track(GdiCol(ThBorder(), 120));
+          g.FillRectangle(&track, (REAL)(WIN_W - 5), trackTop, 2.0f, trackH);
+          REAL thumbH = (std::max)(
+              14.0f, trackH * (REAL)rowsH / (REAL)LibContentH());
+          REAL thumbY =
+              trackTop + (REAL)(scroll) / (REAL)maxScroll *
+                             (trackH - thumbH);
+          Gdiplus::SolidBrush thumb(GdiCol(ThDim()));
+          g.FillRectangle(&thumb, (REAL)(WIN_W - 6), thumbY, 3.0f, thumbH);
+        }
+      }
+      g.Restore(gs);
+    }
+  }
+
   if (clicker && extraA > 0) {
     Gdiplus::GraphicsState gs = g.Save();
     g.SetClip(Gdiplus::RectF(0, (REAL)(TB_H + TOOL_H), (REAL)WIN_W,
@@ -688,7 +1345,6 @@ static void Paint() {
     std::wstring values[5] = {ClickIntervalText(), ClickTargetText(),
                               ClickValueText(), ClickTypeText(),
                               ClickHoldText()};
-    Gdiplus::Font f7(mem, ThFont(7));
     Gdiplus::SolidBrush lb(GdiCol(ThDim()));
     Gdiplus::SolidBrush vb(GdiCol(run ? ThDim() : ThText()));
     int cellCount = g_cfg.clickType == CLICK_HOLD ? 5 : 4;
@@ -697,24 +1353,24 @@ static void Paint() {
       if (r.top >= sy)
         break;
       if (i == 4) {
-        g.DrawString(labels[i].c_str(), -1, &f7,
+        g.DrawString(labels[i].c_str(), -1, &body,
                      Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top, 120.0f,
                                     (REAL)(r.bottom - r.top)),
                      &SfVC(), &lb);
-        g.DrawString(values[i].c_str(), -1, &f8,
+        g.DrawString(values[i].c_str(), -1, &body,
                      Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top,
                                     (REAL)(r.right - r.left - 16),
                                     (REAL)(r.bottom - r.top)),
                      &SfR(), &vb);
         continue;
       }
-      g.DrawString(labels[i].c_str(), -1, &f7,
-                   Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top + 1,
-                                  (REAL)(r.right - r.left - 16), 12.0f),
+      g.DrawString(labels[i].c_str(), -1, &body,
+                   Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top + 2,
+                                  (REAL)(r.right - r.left - 16), 20.0f),
                    &SfL(), &lb);
-      g.DrawString(values[i].c_str(), -1, &f8,
-                   Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top + 13,
-                                  (REAL)(r.right - r.left - 16), 15.0f),
+      g.DrawString(values[i].c_str(), -1, &body,
+                   Gdiplus::RectF((REAL)r.left + 8, (REAL)r.top + 22,
+                                  (REAL)(r.right - r.left - 16), 20.0f),
                    &SfL(), &vb);
     }
     g.Restore(gs);
@@ -750,9 +1406,9 @@ static void Paint() {
 
     std::wstring status = DockStatusText();
     Gdiplus::RectF sBounds;
-    g.MeasureString(status.c_str(), -1, &f8, Gdiplus::PointF(0, 0), &SfVC(),
+    g.MeasureString(status.c_str(), -1, &body, Gdiplus::PointF(0, 0), &SfVC(),
                     &sBounds);
-    REAL maxW = 118.0f;
+    REAL maxW = (REAL)(WIN_W - 135);
     REAL textX = 30.0f;
     if (sBounds.Width > maxW) {
       DWORD now = GetTickCount();
@@ -773,14 +1429,15 @@ static void Paint() {
                     : (st == ST_PLAY || run) ? PlayBlue()
                                              : ThDim();
     Gdiplus::SolidBrush ttxt(GdiCol(scol));
-    g.DrawString(status.c_str(), -1, &f8,
+    g.DrawString(status.c_str(), -1, &body,
                  Gdiplus::RectF(textX, (REAL)(sy + 1), sBounds.Width + 4.0f,
                                 (REAL)STATUS_H),
                  &SfVC(), &ttxt);
     g.Restore(gState);
 
-    g.DrawString(APP_VERSION, -1, &f8,
-                 Gdiplus::RectF(150, (REAL)(sy + 1), 72, (REAL)STATUS_H),
+    g.DrawString(APP_VERSION, -1, &body,
+                 Gdiplus::RectF((REAL)(WIN_W - 99), (REAL)(sy + 1), 72,
+                                (REAL)STATUS_H),
                  &SfR(), &dim);
     RECT ub = UpdateBtnRect();
     if (g_hoverT == 5) {
@@ -1736,6 +2393,9 @@ static void BuildClickerMenu(HMENU root) {
   std::wstring hkItem = std::wstring(L(L_HK_CLICKER)) + L":   " +
                         FmtHk(g_cfg.playMods, g_cfg.playVk);
   AddMI(hk, IDM_HKCLICK, hkItem.c_str(), 0xE70F);
+  std::wstring stopItem = std::wstring(L(L_HK_STOP)) + L":   " +
+                          FmtHk(g_cfg.stopMods, g_cfg.stopVk);
+  AddMI(hk, IDM_HKS0, stopItem.c_str(), 0xE70F);
   AppendMenuW(hk, MF_SEPARATOR, 0, nullptr);
   AppendPanicMenu(hk);
   AppendMenuW(root, MF_POPUP, (UINT_PTR)hk, L(L_HOTKEYS));
@@ -1762,11 +2422,10 @@ static void BuildMenu(HMENU root) {
   int st = g_state.load();
 
   std::wstring recHk = FmtHk(g_cfg.recordMods, g_cfg.recordVk);
-  std::wstring playHk = (st == ST_PLAY) ? ActiveStopKeysText()
-                                        : FmtHk(g_cfg.playMods, g_cfg.playVk);
+  std::wstring playHk = FmtHk(g_cfg.playMods, g_cfg.playVk);
   std::wstring recText = std::wstring(st == ST_REC ? L(L_STOP) : L(L_REC)) +
                          (recHk.empty() ? L"" : (L"\t" + recHk));
-  std::wstring playText = std::wstring(st == ST_PLAY ? L(L_STOP) : L(L_PLAY)) +
+  std::wstring playText = std::wstring(L(L_PLAY)) +
                           (playHk.empty() ? L"" : (L"\t" + playHk));
 
   AppendMenuW(root, MF_STRING, IDM_REC, recText.c_str());
@@ -1774,8 +2433,13 @@ static void BuildMenu(HMENU root) {
               st == ST_REC ? GfxGlyphBitmap(GLYPH_STOP, g_menuIcon)
                            : GfxDotBitmap(RecRed()));
   AppendMenuW(root, MF_STRING, IDM_PLAY, playText.c_str());
-  GfxMenuGlyph(root, IDM_PLAY, st == ST_PLAY ? GLYPH_STOP : GLYPH_PLAY,
-               g_menuIcon);
+  GfxMenuGlyph(root, IDM_PLAY, GLYPH_PLAY, g_menuIcon);
+  std::wstring stopHk = FmtHk(g_cfg.stopMods, g_cfg.stopVk);
+  std::wstring stopText =
+      std::wstring(L(L_STOP)) + (stopHk.empty() ? L"" : (L"\t" + stopHk));
+  AppendMenuW(root, MF_STRING | ((st == ST_REC || st == ST_PLAY) ? 0 : MF_GRAYED),
+              IDM_STOP_HOTKEY, stopText.c_str());
+  GfxMenuGlyph(root, IDM_STOP_HOTKEY, GLYPH_STOP, g_menuIcon);
   AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
 
   std::wstring openText = std::wstring(L(L_OPEN)) + L"\tCtrl+O";
@@ -1849,8 +2513,11 @@ static void BuildMenu(HMENU root) {
                          FmtHk(g_cfg.recordMods, g_cfg.recordVk);
   std::wstring playItem = std::wstring(L(L_HK_PLAY)) + L":   " +
                           FmtHk(g_cfg.playMods, g_cfg.playVk);
+  std::wstring stopItem = std::wstring(L(L_HK_STOP)) + L":   " +
+                          FmtHk(g_cfg.stopMods, g_cfg.stopVk);
   AddMI(hk, IDM_HKR0, recItem.c_str(), 0xE70F);
   AddMI(hk, IDM_HKP0, playItem.c_str(), 0xE70F);
+  AddMI(hk, IDM_HKS0, stopItem.c_str(), 0xE70F);
   AppendMenuW(hk, MF_SEPARATOR, 0, nullptr);
   AppendPanicMenu(hk);
   AppendMenuW(root, MF_POPUP, (UINT_PTR)hk, L(L_HOTKEYS));
@@ -2040,6 +2707,25 @@ static bool CursorWindowElevated() {
   return WindowElevated(GetAncestor(h, GA_ROOT));
 }
 
+static void StopRecordingAndSave() {
+  if (g_state.load() != ST_REC)
+    return;
+  UI_DBG("StopRecordingAndSave events=%zu\n", g_events.size());
+  Engine_RecordStop();
+  if (g_events.empty()) {
+    g_lastFile.clear();
+    g_dirty = false;
+    return;
+  }
+  if (LibraryAutoSaveRecording()) {
+    StatusShow(L(L_LIB_REC_SAVED), 2500);
+  } else {
+    g_lastFile.clear();
+    g_dirty = true;
+    StatusShow(L(L_SAVEFAIL), 3000);
+  }
+}
+
 static void StartRecordWithCountdown() {
   if (g_cfg.recordCountdown > 0) {
     g_recCountdown = g_cfg.recordCountdown;
@@ -2066,32 +2752,106 @@ static void CancelPlayCountdown() {
     return;
   g_playCountdown = 0;
   KillTimer(g_hwnd, 5);
+  g_queuePending = false;
+  if (!g_queueActive) {
+    g_playQueue.clear();
+    g_playQueueIndex = 0;
+  }
   StatusHide();
   InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-static void PlayCountdownTick() {
-  if (g_playCountdown <= 0) {
-    KillTimer(g_hwnd, 5);
-    return;
-  }
-  g_playCountdown--;
-  if (g_playCountdown <= 0) {
-    KillTimer(g_hwnd, 5);
-    if (Engine_Play()) {
-      StatusPersistent(EngineStatusText().c_str());
-      if (g_cfg.autoMinimize)
-        ShowWindow(g_hwnd, SW_HIDE);
+static bool StartQueueItem(size_t idx) {
+  if (idx >= g_playQueue.size())
+    return false;
+  const std::wstring path = g_playQueue[idx];
+  LibItem *item = nullptr;
+  for (auto &it : g_library) {
+    if (_wcsicmp(it.path.c_str(), path.c_str()) == 0) {
+      item = &it;
+      break;
     }
+  }
+  if (!item)
+    return false;
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    StatusShow(L(L_LIB_NOT_FOUND), 2500);
+    return false;
+  }
+  if (!Engine_Load(path.c_str())) {
+    StatusShow(L(L_ST_INVALID), 2500);
+    return false;
+  }
+  g_lastFile = path;
+  g_dirty = false;
+  g_playQueueIndex = idx;
+  Engine_SetPlaybackProfile(item->continuous ? 1 : item->loops,
+                           item->continuous, g_cfg.loopDelay);
+  return Engine_Play();
+}
+
+static bool StartNextQueueItem() {
+  while (g_queueActive && g_playQueueIndex < g_playQueue.size()) {
+    if (StartQueueItem(g_playQueueIndex))
+      return true;
+    g_playQueueIndex++;
+  }
+  g_queueActive = false;
+  g_playQueue.clear();
+  g_playQueueIndex = 0;
+  return false;
+}
+
+static void AdvancePlayQueue() {
+  if (!g_queueActive || g_queueStopRequested) {
+    g_queueActive = false;
+    g_playQueue.clear();
+    g_playQueueIndex = 0;
     return;
   }
-  wchar_t b[128];
-  swprintf_s(b, L(L_COUNTDOWN_PLAY), g_playCountdown);
-  StatusShow(b, 1200);
+  g_playQueueIndex++;
+  if (StartNextQueueItem()) {
+    StatusPersistent(EngineStatusText().c_str());
+    if (g_cfg.autoMinimize)
+      ShowWindow(g_hwnd, SW_HIDE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+  } else {
+    g_queueAllDone = true;
+    StatusShow(L(L_LIB_ALL_DONE), 2500);
+  }
+}
+
+static void BeginRequestedPlaybackNow() {
+  bool started = false;
+  if (g_queuePending) {
+    g_queuePending = false;
+    g_queueActive = true;
+    g_playQueueIndex = 0;
+    started = StartNextQueueItem();
+  } else {
+    started = Engine_Play();
+  }
+  if (!started) {
+    StatusShow(L(L_LIB_NO_CHECKED), 2500);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  StatusPersistent(EngineStatusText().c_str());
+  if (g_cfg.autoMinimize)
+    ShowWindow(g_hwnd, SW_HIDE);
   InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-static void StartPlayWithCountdown() {
+static void StartFilesNowOrAfterCountdown(const std::vector<std::wstring> &files) {
+  if (g_state.load() != ST_IDLE)
+    return;
+  CancelRecordCountdown();
+  CancelPlayCountdown();
+  g_playQueue = files;
+  g_playQueueIndex = 0;
+  g_queueStopRequested = false;
+  g_queueAllDone = false;
+  g_queuePending = true;
   if (g_cfg.playCountdown > 0) {
     g_playCountdown = g_cfg.playCountdown;
     wchar_t b[128];
@@ -2103,11 +2863,219 @@ static void StartPlayWithCountdown() {
     InvalidateRect(g_hwnd, nullptr, FALSE);
     return;
   }
-  if (Engine_Play()) {
-    StatusPersistent(EngineStatusText().c_str());
+  BeginRequestedPlaybackNow();
+}
+
+static void StartCurrentMacroPlayback() {
+  if (g_state.load() != ST_IDLE)
+    return;
+  CancelRecordCountdown();
+  CancelPlayCountdown();
+  g_queuePending = false;
+  g_queueActive = false;
+  g_queueStopRequested = false;
+  g_queueAllDone = false;
+  g_playQueue.clear();
+  g_playQueueIndex = 0;
+  Engine_SetPlaybackProfile(g_cfg.loops, g_cfg.continuous != 0,
+                           g_cfg.loopDelay);
+  if (g_cfg.playCountdown > 0) {
+    g_playCountdown = g_cfg.playCountdown;
+    wchar_t b[128];
+    swprintf_s(b, L(L_COUNTDOWN_PLAY), g_playCountdown);
+    StatusShow(b, 1200);
+    SetTimer(g_hwnd, 5, 1000, nullptr);
     if (g_cfg.autoMinimize)
       ShowWindow(g_hwnd, SW_HIDE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
   }
+  BeginRequestedPlaybackNow();
+}
+
+static void StartPlaybackRequest() {
+  if (g_state.load() != ST_IDLE) {
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  LibEnsureLoaded();
+  std::vector<std::wstring> checked;
+  for (const auto &it : g_library) {
+    if (!it.checked)
+      continue;
+    if (GetFileAttributesW(it.path.c_str()) != INVALID_FILE_ATTRIBUTES)
+      checked.push_back(it.path);
+  }
+  if (!checked.empty()) {
+    StartFilesNowOrAfterCountdown(checked);
+    return;
+  }
+  if (g_events.empty()) {
+    StatusShow(L(g_library.empty() ? L_ST_NOTHING : L_LIB_NO_CHECKED), 2500);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  StartCurrentMacroPlayback();
+}
+
+static void StopPlaybackAndQueue() {
+  CancelPlayCountdown();
+  g_queuePending = false;
+  g_queueStopRequested = true;
+  g_queueAllDone = false;
+  g_queueActive = false;
+  g_playQueue.clear();
+  g_playQueueIndex = 0;
+  if (g_state.load() == ST_PLAY)
+    Engine_PlayStop();
+}
+
+static void ShowLibraryContextMenu(int idx, bool onHeader) {
+  if (g_state.load() != ST_IDLE || Clicker_IsRunning()) {
+    TrackMenu();
+    return;
+  }
+  if (!g_libLoaded)
+    LibEnsureLoaded();
+  GfxMenuTheme();
+  g_menuIcon = MenuIconColor();
+  HMENU m = CreatePopupMenu();
+  if (!onHeader && idx >= 0 && idx < (int)g_library.size()) {
+    const LibItem &it = g_library[idx];
+    AddMI(m, IDM_LIB_PLAY_THIS, L(L_LIB_PLAY_THIS), GLYPH_PLAY);
+    HMENU loop = CreatePopupMenu();
+    AddCheck(loop, IDM_LIB_LOOP_1, L"1", !it.continuous && it.loops == 1);
+    AddCheck(loop, IDM_LIB_LOOP_2, L"2", !it.continuous && it.loops == 2);
+    AddCheck(loop, IDM_LIB_LOOP_3, L"3", !it.continuous && it.loops == 3);
+    AddCheck(loop, IDM_LIB_LOOP_5, L"5", !it.continuous && it.loops == 5);
+    AddCheck(loop, IDM_LIB_LOOP_10, L"10", !it.continuous && it.loops == 10);
+    bool custom = !it.continuous && it.loops != 1 && it.loops != 2 &&
+                  it.loops != 3 && it.loops != 5 && it.loops != 10;
+    wchar_t customText[96];
+    swprintf_s(customText, L"%s (%d)...", L(L_LOOPSCUSTOM), it.loops);
+    AddCheck(loop, IDM_LIB_LOOP_CUSTOM, customText, custom);
+    AppendMenuW(loop, MF_SEPARATOR, 0, nullptr);
+    AddCheck(loop, IDM_LIB_LOOP_FOREVER, L(L_LIB_FOREVER_MENU), it.continuous);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)loop, L(L_LOOPS));
+    IconLast(m, 0xE8EE);
+    AddCheck(m, IDM_LIB_TOGGLE_CHECK,
+             L(it.checked ? L_LIB_UNCHECK : L_LIB_CHECK), it.checked);
+    AddMI(m, IDM_LIB_ONLY_CHECK, L(L_LIB_ONLY_CHECK), 0xE8FB);
+    AddMI(m, IDM_LIB_CHECK_ALL, L(L_LIB_CHECK_ALL), 0xE73E);
+    AddMI(m, IDM_LIB_UNCHECK_ALL, L(L_LIB_UNCHECK_ALL), 0xE711);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AddMI(m, IDM_LIB_REVEAL, L(L_LIB_REVEAL), 0xE838);
+    AddMI(m, IDM_LIB_DELETE, L(L_LIB_DELETE), 0xE74D);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AddMI(m, IDM_LIB_REFRESH, L(L_LIB_REFRESH), 0xE72C);
+    AddMI(m, IDM_LIB_FOLDER, L(L_LIB_FOLDER), 0xE838);
+  } else {
+    AddMI(m, IDM_LIB_PLAY_CHECKED, L(L_LIB_PLAY_CHECKED), GLYPH_PLAY);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AddMI(m, IDM_LIB_CHECK_ALL, L(L_LIB_CHECK_ALL), 0xE73E);
+    AddMI(m, IDM_LIB_UNCHECK_ALL, L(L_LIB_UNCHECK_ALL), 0xE711);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AddMI(m, IDM_LIB_IMPORT, L(L_LIB_IMPORT), 0xE8B5);
+    AddMI(m, IDM_LIB_REFRESH, L(L_LIB_REFRESH), 0xE72C);
+    AddMI(m, IDM_LIB_FOLDER, L(L_LIB_FOLDER), 0xE838);
+  }
+  POINT p;
+  GetCursorPos(&p);
+  SetForegroundWindow(g_hwnd);
+  int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                           p.x, p.y, 0, g_hwnd, nullptr);
+  DestroyMenu(m);
+  UI_DBG("LibMenu idx=%d cmd=%d\n", idx, cmd);
+  if (!cmd)
+    return;
+  if (cmd == IDM_LIB_PLAY_CHECKED) {
+    StartPlaybackRequest();
+    return;
+  }
+  if (cmd == IDM_LIB_PLAY_THIS && idx >= 0 && idx < (int)g_library.size()) {
+    std::vector<std::wstring> one(1, g_library[idx].path);
+    StartFilesNowOrAfterCountdown(one);
+    return;
+  }
+  if (cmd == IDM_LIB_CHECK_ALL || cmd == IDM_LIB_UNCHECK_ALL) {
+    bool on = cmd == IDM_LIB_CHECK_ALL;
+    for (auto &it : g_library)
+      it.checked = on;
+    LibSave();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    return;
+  }
+  if (cmd == IDM_LIB_REFRESH) {
+    LibRefresh();
+    return;
+  }
+  if (cmd == IDM_LIB_IMPORT) {
+    LibraryImportDialog();
+    return;
+  }
+  if (cmd == IDM_LIB_FOLDER) {
+    LibOpenFolder();
+    return;
+  }
+  if (idx < 0 || idx >= (int)g_library.size())
+    return;
+  LibItem &it = g_library[idx];
+  if (cmd >= IDM_LIB_LOOP_1 && cmd <= IDM_LIB_LOOP_10) {
+    static const int values[] = {1, 2, 3, 5, 10};
+    it.loops = values[cmd - IDM_LIB_LOOP_1];
+    it.continuous = false;
+    LibSave();
+  } else if (cmd == IDM_LIB_LOOP_CUSTOM) {
+    int v = it.loops;
+    if (InputDialog(L(L_Q_LOOPS), it.loops, 1, 99999, v)) {
+      it.loops = v;
+      it.continuous = false;
+      LibSave();
+    }
+  } else if (cmd == IDM_LIB_LOOP_FOREVER) {
+    if (it.continuous)
+      it.continuous = false;
+    else {
+      it.continuous = true;
+      if (it.loops < 1)
+        it.loops = 1;
+    }
+    LibSave();
+  } else if (cmd == IDM_LIB_TOGGLE_CHECK) {
+    it.checked = !it.checked;
+    LibSave();
+  } else if (cmd == IDM_LIB_ONLY_CHECK) {
+    for (auto &other : g_library)
+      other.checked = false;
+    it.checked = true;
+    LibSave();
+  } else if (cmd == IDM_LIB_REVEAL) {
+    LibRevealItem(idx);
+  } else if (cmd == IDM_LIB_DELETE) {
+    LibDeleteItem(idx);
+  }
+  InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void PlayCountdownTick() {
+  if (g_playCountdown <= 0) {
+    KillTimer(g_hwnd, 5);
+    return;
+  }
+  g_playCountdown--;
+  if (g_playCountdown <= 0) {
+    KillTimer(g_hwnd, 5);
+    BeginRequestedPlaybackNow();
+    return;
+  }
+  wchar_t b[128];
+  swprintf_s(b, L(L_COUNTDOWN_PLAY), g_playCountdown);
+  StatusShow(b, 1200);
+  InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void StartPlayWithCountdown() {
+  StartPlaybackRequest();
 }
 
 static void SnapUi() {
@@ -2138,7 +3106,8 @@ static void ApplyOpacity() {
 }
 
 static void UpdateExtraTarget() {
-  g_extraTarget = ClickerMode() ? (float)ClickAreaH() : 0.0f;
+  g_extraTarget =
+      ClickerMode() ? (float)ClickAreaH() : (float)LibRowsTarget();
   EnsureUiTimer();
 }
 
@@ -2166,9 +3135,9 @@ static void SetMode(int mode) {
   CancelPlayCountdown();
   int st = g_state.load();
   if (st == ST_REC)
-    Engine_RecordStop();
+    StopRecordingAndSave();
   else if (st == ST_PLAY)
-    Engine_PlayStop();
+    StopPlaybackAndQueue();
   if (Clicker_IsRunning())
     Clicker_Stop();
   g_cfg.mode = mode;
@@ -2225,6 +3194,65 @@ static void StopClicker(bool userAction) {
     StatusShow(L(L_CLICK_STOPPED), 2000);
   }
   InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void StopEverything() {
+  bool did = false;
+  if (g_recCountdown > 0) {
+    CancelRecordCountdown();
+    did = true;
+  }
+  if (g_playCountdown > 0) {
+    CancelPlayCountdown();
+    did = true;
+  }
+  int st = g_state.load();
+  if (st == ST_REC) {
+    StopRecordingAndSave();
+    did = true;
+  } else if (st == ST_PLAY) {
+    StopPlaybackAndQueue();
+    did = true;
+  } else {
+    g_queuePending = false;
+    g_queueActive = false;
+    g_playQueue.clear();
+    g_playQueueIndex = 0;
+  }
+  if (Clicker_IsRunning()) {
+    StopClicker(true);
+    did = true;
+  }
+  if (did && g_cfg.autoMinimize) {
+    ShowWindow(g_hwnd, SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+  }
+  InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void CloseApplication() {
+  if (g_recCountdown > 0)
+    CancelRecordCountdown();
+  if (g_playCountdown > 0)
+    CancelPlayCountdown();
+  int st = g_state.load();
+  if (st == ST_REC) {
+    StopRecordingAndSave();
+  } else if (st == ST_PLAY) {
+    StopPlaybackAndQueue();
+  } else {
+    g_queuePending = false;
+    g_queueActive = false;
+    g_playQueue.clear();
+    g_playQueueIndex = 0;
+  }
+  if (Clicker_IsRunning()) {
+    Clicker_Stop();
+    g_clickPrev = false;
+  }
+  ConfigSave();
+  if (g_hwnd)
+    PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
 }
 
 static void ClickCellAction(int i) {
@@ -2435,21 +3463,137 @@ static UINT HkSysMod(int m) {
          MOD_NOREPEAT;
 }
 
+static bool g_hkRegistered[3] = {false, false, false};
+static bool g_hkPrevDown[3] = {false, false, false};
+static bool g_hkKeyDown[256] = {};
+static HHOOK g_hkFallbackHook = nullptr;
+
+static bool HotkeyModsDown(int mods) {
+  auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+  if (mods & HK_CTRL) {
+    if (!down(VK_CONTROL) && !down(VK_LCONTROL) && !down(VK_RCONTROL))
+      return false;
+  } else if (down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL)) {
+    return false;
+  }
+  if (mods & HK_SHIFT) {
+    if (!down(VK_SHIFT) && !down(VK_LSHIFT) && !down(VK_RSHIFT))
+      return false;
+  } else if (down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT)) {
+    return false;
+  }
+  if (mods & HK_ALT) {
+    if (!down(VK_MENU) && !down(VK_LMENU) && !down(VK_RMENU))
+      return false;
+  } else if (down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU)) {
+    return false;
+  }
+  if (mods & HK_WIN) {
+    if (!down(VK_LWIN) && !down(VK_RWIN))
+      return false;
+  } else if (down(VK_LWIN) || down(VK_RWIN)) {
+    return false;
+  }
+  return true;
+}
+
 static void HotkeyRegisterAll(HWND hwnd) {
   UnregisterHotKey(hwnd, HK_ID_REC);
   UnregisterHotKey(hwnd, HK_ID_PLAY);
-  if (g_cfg.recordVk) {
-    UINT mod = HkSysMod(g_cfg.recordMods);
-    if (!RegisterHotKey(hwnd, HK_ID_REC, mod, g_cfg.recordVk)) {
-      RegisterHotKey(hwnd, HK_ID_REC, mod & ~MOD_NOREPEAT, g_cfg.recordVk);
+  UnregisterHotKey(hwnd, HK_ID_STOP);
+  auto reg = [&](int slot, int id, int mods, int vk) {
+    g_hkRegistered[slot] = false;
+    if (!vk) {
+      UI_DBG("Hotkey skipped id=%d\n", id);
+      return;
+    }
+    UINT mod = HkSysMod(mods);
+    BOOL ok = RegisterHotKey(hwnd, id, mod, vk);
+    if (!ok)
+      ok = RegisterHotKey(hwnd, id, mod & ~MOD_NOREPEAT, vk);
+    g_hkRegistered[slot] = ok != FALSE;
+    UI_DBG("Hotkey id=%d mods=%d vk=%d ok=%d err=%lu\n", id, mods, vk, ok,
+           GetLastError());
+  };
+  reg(0, HK_ID_REC, g_cfg.recordMods, g_cfg.recordVk);
+  reg(1, HK_ID_PLAY, g_cfg.playMods, g_cfg.playVk);
+  reg(2, HK_ID_STOP, g_cfg.stopMods, g_cfg.stopVk);
+}
+
+// RegisterHotKey is exclusive and commonly fails when another application
+// already owns F10 or F12. For refused combinations, observe the keyboard
+// before the hotkey dispatcher consumes it. This hook never blocks a key.
+static LRESULT CALLBACK MainKbHookProc(int code, WPARAM wParam, LPARAM lParam) {
+  if (code >= 0 && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN ||
+                    wParam == WM_KEYUP || wParam == WM_SYSKEYUP)) {
+    const KBDLLHOOKSTRUCT *p = (const KBDLLHOOKSTRUCT *)lParam;
+    BYTE vk = (BYTE)p->vkCode;
+    bool up = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+    if (up) {
+      g_hkKeyDown[vk] = false;
+    } else {
+      bool first = !g_hkKeyDown[vk];
+      g_hkKeyDown[vk] = true;
+      bool injected = (p->flags & LLKHF_INJECTED) != 0;
+#ifdef ONTYTASK_ALLOW_INJECTED_HOTKEYS
+      injected = false; // automation builds only; never set in the release exe
+#endif
+      if (first && !injected && g_hwnd) {
+        int slot = -1;
+        if (!g_hkRegistered[0] && g_cfg.recordVk &&
+            vk == (BYTE)g_cfg.recordVk && HotkeyModsDown(g_cfg.recordMods))
+          slot = 0;
+        else if (!g_hkRegistered[1] && g_cfg.playVk &&
+                 vk == (BYTE)g_cfg.playVk && HotkeyModsDown(g_cfg.playMods))
+          slot = 1;
+        else if (!g_hkRegistered[2] && g_cfg.stopVk &&
+                 vk == (BYTE)g_cfg.stopVk && HotkeyModsDown(g_cfg.stopMods))
+          slot = 2;
+        if (slot >= 0) {
+          g_hkPrevDown[slot] = true;
+          UI_DBG("Fallback keyboard hook slot=%d\n", slot);
+          PostMessageW(g_hwnd, WM_HOTKEY,
+                       slot == 0 ? HK_ID_REC
+                                 : (slot == 1 ? HK_ID_PLAY : HK_ID_STOP),
+                       0);
+        }
+      }
     }
   }
-  if (g_cfg.playVk) {
-    UINT mod = HkSysMod(g_cfg.playMods);
-    if (!RegisterHotKey(hwnd, HK_ID_PLAY, mod, g_cfg.playVk)) {
-      RegisterHotKey(hwnd, HK_ID_PLAY, mod & ~MOD_NOREPEAT, g_cfg.playVk);
-    }
+  return CallNextHookEx(g_hkFallbackHook, code, wParam, lParam);
+}
+
+// RegisterHotKey is exclusive and commonly fails when another application
+// already owns F10 or F12. Polling key state is a second, best-effort fallback
+// for setups where an earlier hook consumes the key before ours sees it.
+static void PollFallbackHotkeys() {
+#ifdef ONTYTASK_DEBUG_UI
+  static bool dbgF10 = false, dbgF12 = false;
+  bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+  bool f12 = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+  if (f10 != dbgF10) {
+    UI_DBG("DIAG F10 async=%d\n", f10);
+    dbgF10 = f10;
   }
+  if (f12 != dbgF12) {
+    UI_DBG("DIAG F12 async=%d\n", f12);
+    dbgF12 = f12;
+  }
+#endif
+  auto poll = [](int slot, int id, int mods, int vk) {
+    bool down = !g_hkRegistered[slot] && vk &&
+                (GetAsyncKeyState(vk) & 0x8000) && HotkeyModsDown(mods);
+    if (down && !g_hkPrevDown[slot]) {
+      UI_DBG("Fallback hotkey slot=%d\n", slot);
+      g_hkPrevDown[slot] = true;
+      PostMessageW(g_hwnd, WM_HOTKEY, id, 0);
+    }
+    if (!down)
+      g_hkPrevDown[slot] = false;
+  };
+  poll(0, HK_ID_REC, g_cfg.recordMods, g_cfg.recordVk);
+  poll(1, HK_ID_PLAY, g_cfg.playMods, g_cfg.playVk);
+  poll(2, HK_ID_STOP, g_cfg.stopMods, g_cfg.stopVk);
 }
 
 static void DoCmd(int id) {
@@ -2464,45 +3608,41 @@ static void DoCmd(int id) {
   }
   switch (id) {
   case IDM_REC:
+    UI_DBG("IDM_REC state=%d recCountdown=%d\n", g_state.load(),
+           g_recCountdown);
     if (ClickerMode())
       break;
-    CancelPlayCountdown();
     if (g_recCountdown > 0) {
       CancelRecordCountdown();
       break;
     }
     if (g_state.load() == ST_REC) {
-      Engine_RecordStop();
-      g_lastFile.clear();
-      g_dirty = !g_events.empty();
+      StopRecordingAndSave();
       if (g_cfg.autoMinimize) {
         ShowWindow(g_hwnd, SW_SHOW);
         SetForegroundWindow(g_hwnd);
       }
-    } else if (g_state.load() == ST_PLAY)
-      Engine_PlayStop();
-    else
+    } else if (g_state.load() == ST_PLAY) {
+      StopPlaybackAndQueue();
+    } else {
+      CancelPlayCountdown();
       StartRecordWithCountdown();
+      UI_DBG("After start record state=%d events=%zu\n", g_state.load(),
+             g_events.size());
+    }
     break;
   case IDM_PLAY:
-    if (g_playCountdown > 0) {
-      CancelPlayCountdown();
-      break;
-    }
-    CancelRecordCountdown();
     if (ClickerMode()) {
-      if (Clicker_IsRunning())
-        StopClicker(true);
-      else
+      if (!Clicker_IsRunning())
         StartClicker();
       break;
     }
-    if (g_state.load() == ST_PLAY)
-      Engine_PlayStop();
-    else if (g_state.load() == ST_REC)
-      Engine_RecordStop();
-    else
-      StartPlayWithCountdown();
+    if (g_state.load() != ST_IDLE || g_playCountdown > 0)
+      break;
+    StartPlayWithCountdown();
+    break;
+  case IDM_STOP_HOTKEY:
+    StopEverything();
     break;
   case IDM_CLICK_START:
     StartClicker();
@@ -2696,7 +3836,8 @@ static void DoCmd(int id) {
   case IDM_HKCLICK: {
     int mods = 0, vk = 0;
     if (UiHotkeyCaptureNamed(g_hwnd, L(L_HK_CLICKER), mods, vk)) {
-      if (mods == g_cfg.recordMods && vk == g_cfg.recordVk) {
+      if ((mods == g_cfg.recordMods && vk == g_cfg.recordVk) ||
+          (mods == g_cfg.stopMods && vk == g_cfg.stopVk)) {
         UiMessage(g_hwnd, L(L_ST_CONFLICT), L(L_APPNAME), UI_OK, UI_ICON_ERROR);
         break;
       }
@@ -3167,20 +4308,40 @@ static void DoCmd(int id) {
     ShellExecuteW(g_hwnd, L"open", URL_ISSUE, nullptr, nullptr, SW_SHOWNORMAL);
     break;
   case IDM_HKR0:
-  case IDM_HKP0: {
-    bool play = id == IDM_HKP0;
+  case IDM_HKP0:
+  case IDM_HKS0: {
+    int which = id == IDM_HKR0 ? 0 : (id == IDM_HKP0 ? 1 : 2);
     int mo = 0, vk = 0;
-    if (UiHotkeyCapture(g_hwnd, play, mo, vk)) {
-      int &cm = play ? g_cfg.playMods : g_cfg.recordMods;
-      int &cv = play ? g_cfg.playVk : g_cfg.recordVk;
-      int om = play ? g_cfg.recordMods : g_cfg.playMods;
-      int ov = play ? g_cfg.recordVk : g_cfg.playVk;
-      if (mo == om && vk == ov) {
+    bool ok = which == 2 ? UiHotkeyCaptureNamed(g_hwnd, L(L_HK_STOP), mo, vk)
+                         : UiHotkeyCapture(g_hwnd, which == 1, mo, vk);
+    if (ok) {
+      int cm = which == 0 ? g_cfg.recordMods
+                          : (which == 1 ? g_cfg.playMods : g_cfg.stopMods);
+      int cv = which == 0 ? g_cfg.recordVk
+                          : (which == 1 ? g_cfg.playVk : g_cfg.stopVk);
+      bool conflict = false;
+      if (which != 0 && mo == g_cfg.recordMods && vk == g_cfg.recordVk)
+        conflict = true;
+      if (which != 1 && mo == g_cfg.playMods && vk == g_cfg.playVk)
+        conflict = true;
+      if (which != 2 && mo == g_cfg.stopMods && vk == g_cfg.stopVk)
+        conflict = true;
+      if (conflict) {
         UiMessage(g_hwnd, L(L_ST_CONFLICT), L(L_APPNAME), UI_OK, UI_ICON_ERROR);
         break;
       }
-      cm = mo;
-      cv = vk;
+      if (which == 0) {
+        g_cfg.recordMods = mo;
+        g_cfg.recordVk = vk;
+      } else if (which == 1) {
+        g_cfg.playMods = mo;
+        g_cfg.playVk = vk;
+      } else {
+        g_cfg.stopMods = mo;
+        g_cfg.stopVk = vk;
+      }
+      (void)cm;
+      (void)cv;
       ConfigSave();
       HotkeyRegisterAll(g_hwnd);
     }
@@ -3251,8 +4412,7 @@ static void DoCmd(int id) {
     ShellExecuteW(g_hwnd, L"open", URL_DONATE, nullptr, nullptr, SW_SHOWNORMAL);
     break;
   case IDM_EXIT:
-    ConfigSave();
-    PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
+    CloseApplication();
     break;
   default:
     if (id >= IDM_PANIC_CHANGE_0 && id < IDM_PANIC_CHANGE_0 + MAX_PANIC_KEYS) {
@@ -3313,7 +4473,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     SetTimer(hwnd, 1, 200, nullptr);
     SetTimer(hwnd, 3, 120, nullptr);
     SetTimer(hwnd, 14, 10, nullptr);
+    SetTimer(hwnd, 15, 25, nullptr);
     HotkeyRegisterAll(hwnd);
+    if (!g_hkFallbackHook) {
+      g_hkFallbackHook =
+          SetWindowsHookExW(WH_KEYBOARD_LL, MainKbHookProc, g_hInst, 0);
+      UI_DBG("Fallback keyboard hook=%d err=%lu\n", g_hkFallbackHook != nullptr,
+             GetLastError());
+    }
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
                  (LPARAM)LoadAppIconId(GfxUiIconId(), 16));
     SendMessageW(hwnd, WM_SETICON, ICON_BIG,
@@ -3348,6 +4515,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     pt.x = UiUnscale(pt.x);
     pt.y = UiUnscale(pt.y);
     int nb = -1, nr = -1, nc = -1, nt = 0;
+    int nlh = -1, nlr = -1, nlc = -1;
     bool panel = g_panelTarget > 0.5f;
     if (panel) {
       for (int i = 0; i < 2; i++) {
@@ -3391,6 +4559,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       nt = 5;
     if (PtInRect(&rsb, pt) && g_state.load() == ST_IDLE && !g_events.empty())
       nt = 6;
+    if (!ClickerMode()) {
+      if (LibHeaderAt(pt))
+        nlh = 1;
+      nlr = LibRowAt(pt);
+      nlc = LibCheckAt(pt);
+    }
+    UI_DBG("MM pt=%ld,%ld scale=%d nlh=%d nlr=%d nlc=%d nb=%d nr=%d nc=%d nt=%d\n",
+           pt.x, pt.y, g_cfg.uiScale, nlh, nlr, nlc, nb, nr, nc, nt);
     UINT tid = 0;
     if (nr >= 0)
       tid = TIP_ROW0 + nr;
@@ -3424,14 +4600,19 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     TipSet(tid);
     if (nb != g_hoverB || nr != g_hoverRow || nc != g_hoverCell ||
-        nt != g_hoverT) {
+        nt != g_hoverT || nlh != g_libHoverHeader ||
+        nlr != g_libHoverRow || nlc != g_libHoverCheck) {
       g_hoverB = nb;
       g_hoverRow = nr;
       g_hoverCell = nc;
       g_hoverT = nt;
+      g_libHoverHeader = nlh;
+      g_libHoverRow = nlr;
+      g_libHoverCheck = nlc;
       InvalidateRect(hwnd, nullptr, FALSE);
     }
-    SetCursor((nt >= 4 || nb >= 0 || nr >= 0 || nc >= 0)
+    SetCursor((nt >= 4 || nb >= 0 || nr >= 0 || nc >= 0 || nlh >= 0 ||
+               nlr >= 0)
                   ? LoadCursorW(nullptr, IDC_HAND)
                   : LoadCursorW(nullptr, IDC_ARROW));
     TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, hwnd, 0};
@@ -3443,6 +4624,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     g_hoverRow = -1;
     g_hoverCell = -1;
     g_hoverT = 0;
+    g_libHoverHeader = -1;
+    g_libHoverRow = -1;
+    g_libHoverCheck = -1;
     TipSet(0);
     InvalidateRect(hwnd, nullptr, FALSE);
     return 0;
@@ -3450,13 +4634,24 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     g_pressB = g_hoverB;
     g_pressRow = g_hoverRow;
     g_pressCell = g_hoverCell;
+    g_libPressHeader = g_libHoverHeader;
+    g_libPressRow = g_libHoverRow;
+    g_libPressCheck = g_libHoverCheck;
+    UI_DBG("LD hoverT=%d pressB=%d pressRow=%d pressCell=%d ph=%d pr=%d pc=%d state=%d\n",
+           g_hoverT, g_pressB, g_pressRow, g_pressCell, g_libPressHeader,
+           g_libPressRow, g_libPressCheck, g_state.load());
+    {
+      POINT lpt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+      lpt.x = UiUnscale(lpt.x);
+      lpt.y = UiUnscale(lpt.y);
+      g_libPressHeader = LibHeaderAt(lpt) ? 1 : -1;
+      g_libPressRow = LibRowAt(lpt);
+      g_libPressCheck = LibCheckAt(lpt);
+    }
     if (g_hoverT == 1)
       ShowWindow(hwnd, SW_MINIMIZE);
     else if (g_hoverT == 2) {
-      if (g_cfg.trayEnable)
-        ShowWindow(hwnd, SW_HIDE);
-      else
-        PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
+      CloseApplication();
     } else if (g_hoverT == 3) {
       g_cfg.topmost = !g_cfg.topmost;
       SetWindowPos(hwnd, g_cfg.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0,
@@ -3487,7 +4682,33 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     InvalidateRect(hwnd, nullptr, FALSE);
     return 0;
   case WM_LBUTTONUP:
-    if (g_pressRow >= 0 && g_hoverRow == g_pressRow) {
+  {
+    UI_DBG("LU ph=%d hh=%d pc=%d hc=%d pr=%d hr=%d pb=%d hb=%d state=%d\n",
+           g_libPressHeader, g_libHoverHeader, g_libPressCheck,
+           g_libHoverCheck, g_libPressRow, g_libHoverRow, g_pressB, g_hoverB,
+           g_state.load());
+    POINT upt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    upt.x = UiUnscale(upt.x);
+    upt.y = UiUnscale(upt.y);
+    bool upHeader = LibHeaderAt(upt);
+    int upRow = LibRowAt(upt);
+    int upCheck = LibCheckAt(upt);
+    if (g_libPressHeader == 1 && upHeader) {
+      g_cfg.filesExpanded = !g_cfg.filesExpanded;
+      ConfigSave();
+      UpdateExtraTarget();
+      g_libPressHeader = g_libPressRow = g_libPressCheck = -1;
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    } else if (g_libPressCheck >= 0 && upCheck == g_libPressCheck) {
+      LibToggleChecked(g_libPressCheck);
+      g_libPressHeader = g_libPressRow = g_libPressCheck = -1;
+      return 0;
+    } else if (g_libPressRow >= 0 && upRow == g_libPressRow) {
+      LibOpenItem(g_libPressRow);
+      g_libPressHeader = g_libPressRow = g_libPressCheck = -1;
+      return 0;
+    } else if (g_pressRow >= 0 && g_hoverRow == g_pressRow) {
       SetMode(g_pressRow);
       g_panelTarget = 0.0f;
       EnsureUiTimer();
@@ -3498,6 +4719,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       g_pressB = -1;
       g_pressRow = -1;
       g_pressCell = -1;
+      g_libPressHeader = g_libPressRow = g_libPressCheck = -1;
       if (i == 0)
         ShowFileMenu();
       else if (i == 1)
@@ -3505,7 +4727,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       else if (i == 2)
         DoCmd(ClickerMode() ? IDM_CLICK_START : IDM_REC);
       else if (i == 3)
-        DoCmd(ClickerMode() ? IDM_CLICK_STOP : IDM_PLAY);
+        DoCmd(ClickerMode()
+                  ? (Clicker_IsRunning() ? IDM_CLICK_STOP : IDM_CLICK_START)
+                  : (g_state.load() == ST_PLAY ? IDM_STOP_HOTKEY : IDM_PLAY));
       else if (i == 4)
         TrackMenu();
       return 0;
@@ -3513,10 +4737,50 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     g_pressB = -1;
     g_pressRow = -1;
     g_pressCell = -1;
+    g_libPressHeader = g_libPressRow = g_libPressCheck = -1;
     return 0;
+  }
   case WM_RBUTTONUP:
-    TrackMenu();
+  {
+    POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    pt.x = UiUnscale(pt.x);
+    pt.y = UiUnscale(pt.y);
+    RECT hr = LibHeaderRect();
+    UI_DBG("RU pt=%ld,%ld header=%d row=%d state=%d clicker=%d\n", pt.x, pt.y,
+           PtInRect(&hr, pt) ? 1 : 0, LibRowAt(pt), g_state.load(),
+           ClickerMode() ? 1 : 0);
+    if (!ClickerMode() && PtInRect(&hr, pt)) {
+      ShowLibraryContextMenu(-1, true);
+    } else {
+      int ridx = LibRowAt(pt);
+      if (!ClickerMode() && ridx >= 0)
+        ShowLibraryContextMenu(ridx, false);
+      else
+        TrackMenu();
+    }
     return 0;
+  }
+  case WM_MOUSEWHEEL:
+    if (!ClickerMode() && g_cfg.filesExpanded && LibMaxScroll() > 0) {
+      POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+      ScreenToClient(hwnd, &pt);
+      pt.x = UiUnscale(pt.x);
+      pt.y = UiUnscale(pt.y);
+      int rowsY = TB_H + TOOL_H + LIB_HEADER_H;
+      if (pt.y >= rowsY && pt.y < rowsY + LibRowsTarget()) {
+        int delta = GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA;
+        if (delta == 0)
+          delta = GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1;
+        g_cfg.libScroll -= delta;
+        if (g_cfg.libScroll < 0)
+          g_cfg.libScroll = 0;
+        if (g_cfg.libScroll > LibMaxScroll())
+          g_cfg.libScroll = LibMaxScroll();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+    }
+    return DefWindowProcW(hwnd, msg, w, l);
   case WM_COMMAND:
     DoCmd(LOWORD(w));
     return 0;
@@ -3533,12 +4797,18 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       RecordCountdownTick();
     else if (w == 5)
       PlayCountdownTick();
+    else if (w == 15)
+      PollFallbackHotkeys();
     return 0;
   case WM_HOTKEY:
+    UI_DBG("WM_HOTKEY id=%zu state=%d events=%zu\n", (size_t)w, g_state.load(),
+           g_events.size());
     if (w == HK_ID_REC)
       DoCmd(IDM_REC);
     else if (w == HK_ID_PLAY)
       DoCmd(IDM_PLAY);
+    else if (w == HK_ID_STOP)
+      DoCmd(IDM_STOP_HOTKEY);
     return 0;
   case WM_ENTERSIZEMOVE:
     g_inMove = true;
@@ -3575,17 +4845,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     InvalidateRect(hwnd, nullptr, FALSE);
     return 0;
   case WM_APP_PLAYDONE:
+    AdvancePlayQueue();
     TraySync();
-    StatusHide();
+    if (g_state.load() != ST_PLAY && !g_queueAllDone)
+      StatusHide();
     CursorTipHide();
-    if (g_cfg.autoMinimize) {
+    if (g_cfg.autoMinimize && g_state.load() != ST_PLAY) {
       ShowWindow(hwnd, SW_SHOW);
       SetForegroundWindow(hwnd);
     }
-    if (g_playStopped.load())
+    if (g_state.load() != ST_PLAY && !g_queueAllDone &&
+        !g_queueActive && g_playStopped.load())
       StatusShow(L(L_ST_PLAYSTOP), 2500);
     InvalidateRect(hwnd, nullptr, FALSE);
-    if (g_closeAfterPlay) {
+    if (g_closeAfterPlay && g_state.load() != ST_PLAY) {
       DestroyWindow(hwnd);
       return 0;
     }
@@ -3728,10 +5001,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_CLOSE:
-    if (g_cfg.trayEnable)
-      ShowWindow(hwnd, SW_HIDE);
-    else
-      PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
+    CloseApplication();
     return 0;
   case WM_QUERYENDSESSION:
     ConfigSave();
@@ -3745,11 +5015,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     }
     return 0;
   case WM_DESTROY:
+    if (g_hkFallbackHook) {
+      UnhookWindowsHookEx(g_hkFallbackHook);
+      g_hkFallbackHook = nullptr;
+    }
     KillTimer(hwnd, 1);
     KillTimer(hwnd, 2);
     KillTimer(hwnd, 4);
     KillTimer(hwnd, 5);
     KillTimer(hwnd, 16);
+    KillTimer(hwnd, 15);
     Clicker_Stop();
     Engine_Shutdown();
     if (!IsIconic(hwnd)) {
@@ -4501,7 +5776,7 @@ static void ShowAbout() {
   int x = pr.left + (pr.right - pr.left - AB_W) / 2;
   int y = pr.top + (pr.bottom - pr.top - AB_H) / 2;
   g_abHwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"OntyTaskAbout",
-                             L"About OntyTask", WS_POPUP | WS_VISIBLE, x, y,
+                              L"About OntyTask", WS_POPUP | WS_VISIBLE, x, y,
                              AB_W, AB_H, g_hwnd, nullptr, g_hInst, &s_ab);
 }
 
@@ -4510,7 +5785,7 @@ static void RegisterClasses() {
   wc.hInstance = g_hInst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.lpfnWndProc = MainProc;
-  wc.lpszClassName = L"OntyTaskMain";
+  wc.lpszClassName = MAIN_WND_CLASS;
   RegisterClassW(&wc);
   wc.lpfnWndProc = InputProc;
   wc.lpszClassName = L"OntyTaskInput";
@@ -4579,9 +5854,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LocalFree(argv);
   }
 
-  HANDLE mutex = CreateMutexW(nullptr, FALSE, L"OntyTask.SingleInstance");
+  HANDLE mutex = CreateMutexW(nullptr, FALSE, MAIN_MUTEX_NAME);
   if (GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND prev = FindWindowW(L"OntyTaskMain", nullptr);
+    HWND prev = FindWindowW(MAIN_WND_CLASS, nullptr);
     if (prev) {
       std::wstring cmdLine = GetCommandLineW();
       COPYDATASTRUCT cds = {};
@@ -4606,7 +5881,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
   g_msgTaskbar = RegisterWindowMessageW(L"TaskbarCreated");
   RegisterClasses();
   int x = g_cfg.x, y = g_cfg.y;
-  g_extraH = ClickerMode() ? (float)ClickAreaH() : 0.0f;
+  if (!g_libLoaded)
+    LibReload();
+  g_extraH = ClickerMode() ? (float)ClickAreaH() : (float)LibRowsTarget();
   g_extraTarget = g_extraH;
   int startH = UiPx(WinBaseH() + (int)(g_extraH + 0.5f));
   int ww = UiPx(WIN_W);
@@ -4614,11 +5891,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
       vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
   int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN),
       vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  if (x < vx - ww + 20 || x > vx + vw - 20 || y < vy || y > vy + vh - 40) {
+  if (x < vx - ww + 20 || x + ww > vx + vw - 20 || y < vy ||
+      y > vy + vh - 40) {
     x = vx + (vw - ww) / 2;
     y = vy + (vh - startH) / 3;
   }
-  g_hwnd = CreateWindowExW(0, L"OntyTaskMain", L"OntyTask",
+  g_hwnd = CreateWindowExW(0, MAIN_WND_CLASS, L"OntyTask",
                            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, x, y, ww,
                            startH, nullptr, nullptr, hInst, nullptr);
   ApplyOpacity();
@@ -4682,8 +5960,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
   TrayAdd();
   Update_AutoCheck();
 
-  if (cli.play)
-    DoCmd(IDM_PLAY);
+  if (cli.play) {
+    if (!cli.file.empty())
+      StartCurrentMacroPlayback();
+    else
+      DoCmd(IDM_PLAY);
+  }
   else if (cli.rec)
     DoCmd(IDM_REC);
 

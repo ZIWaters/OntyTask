@@ -9,6 +9,7 @@
 bin/
 obj/
 build/
+build-mingw/
 [Rr]elease/
 [Dd]ebug/
 *.exe
@@ -29,5 +30,8 @@ build/
 
 OntyTask.ini
 *.onty
+tools/
+docs/
+dist/
 
 .dev/
