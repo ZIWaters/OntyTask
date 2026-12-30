@@ -1,4 +1,4 @@
-#include "core/update.h"
+﻿#include "core/update.h"
 #include "core/config.h"
 #include <atomic>
 #include <string>
@@ -9,12 +9,12 @@ const wchar_t *APP_VERSION_RAW = L"0.3.4";
 static const wchar_t *VER_URL =
     L"https://raw.githubusercontent.com/Agzes/OntyTask/main/version";
 const wchar_t *URL_RELEASES = L"https://github.com/Agzes/OntyTask/releases";
-const wchar_t *URL_GITHUB = L"https://github.com/Agzes/OntyTask";
+const wchar_t *URL_GITHUB = L"https://github.com/ZIWaters/OntyTask";
 const wchar_t *URL_ISSUE = L"https://github.com/Agzes/OntyTask/issues/new";
 const wchar_t *URL_LICENSE =
-    L"https://github.com/Agzes/OntyTask/blob/main/LICENSE";
+    L"https://github.com/ZIWaters/OntyTask/blob/main/LICENSE";
 const wchar_t *URL_CREDITS =
-    L"https://github.com/Agzes/OntyTask/blob/main/CREDITS.md";
+    L"https://github.com/ZIWaters/OntyTask/blob/main/CREDITS.md";
 const wchar_t *URL_DONATE = L"https://agzes.github.io/donate";
 
 static const int CUR_VERSION = 200000;

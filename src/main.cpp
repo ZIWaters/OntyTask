@@ -5452,55 +5452,115 @@ struct AbDlg {
 
 static AbDlg *g_ab = nullptr;
 
-static const int AB_W = 280, AB_H = 228;
+static const int AB_W_LOG = 320;
+struct AbMetrics {
+  int w = 0, h = 0, headerH = 0;
+  int descTop = 0, descLineH = 0, descLines = 0;
+  int metaTop = 0, metaLineH = 0;
+  int actionsTop = 0, actionsH = 0;
+  int footerTop = 0, footerH = 0;
+};
+static AbMetrics g_abM;
+static std::vector<std::wstring> g_abDescLines;
+
+static int AbPx(int v) { return MulDiv(v, GfxDpi(), 96); }
+
 static RECT AbCloseRect() {
-  RECT r = {AB_W - 30, 0, AB_W, 30};
+  RECT r = {g_abM.w - AbPx(30), 0, g_abM.w, AbPx(30)};
   return r;
 }
 static RECT AbUpdRect() {
-  RECT r = {0, AB_H - 58, AB_W * 2 / 3, AB_H - 32};
+  RECT r = {0, g_abM.actionsTop, g_abM.w * 2 / 3,
+            g_abM.actionsTop + g_abM.actionsH};
   return r;
 }
 static RECT AbDonRect() {
-  RECT r = {AB_W * 2 / 3, AB_H - 58, AB_W, AB_H - 32};
+  RECT r = {g_abM.w * 2 / 3, g_abM.actionsTop, g_abM.w,
+            g_abM.actionsTop + g_abM.actionsH};
   return r;
 }
 static RECT AbGhRect() {
-  RECT r = {0, AB_H - 32, AB_W / 3, AB_H};
+  RECT r = {0, g_abM.footerTop, g_abM.w / 3, g_abM.h};
   return r;
 }
 static RECT AbLiRect() {
-  RECT r = {AB_W / 3, AB_H - 32, AB_W * 2 / 3, AB_H};
+  RECT r = {g_abM.w / 3, g_abM.footerTop, g_abM.w * 2 / 3, g_abM.h};
   return r;
 }
 static RECT AbCrRect() {
-  RECT r = {AB_W * 2 / 3, AB_H - 32, AB_W, AB_H};
+  RECT r = {g_abM.w * 2 / 3, g_abM.footerTop, g_abM.w, g_abM.h};
   return r;
 }
 
 static std::vector<std::wstring> WrapText(HDC dc, const std::wstring &s,
                                           int maxW) {
   std::vector<std::wstring> out;
-  std::wstring line;
-  size_t i = 0;
-  while (i < s.size()) {
-    size_t j = s.find(L' ', i);
-    if (j == std::wstring::npos)
-      j = s.size();
-    std::wstring word = s.substr(i, j - i);
-    std::wstring test = line.empty() ? word : line + L" " + word;
-    SIZE sz;
-    GetTextExtentPoint32W(dc, test.c_str(), (int)test.size(), &sz);
-    if (sz.cx > maxW && !line.empty()) {
-      out.push_back(line);
-      line = word;
-    } else
-      line = test;
-    i = j + 1;
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    size_t end = s.find(L'\n', pos);
+    if (end == std::wstring::npos)
+      end = s.size();
+    std::wstring para = s.substr(pos, end - pos);
+    if (!para.empty() && para.back() == L'\r')
+      para.pop_back();
+    if (para.empty()) {
+      out.push_back(L"");
+    } else {
+      std::wstring line;
+      for (wchar_t ch : para) {
+        std::wstring test = line;
+        test.push_back(ch);
+        SIZE sz = {};
+        GetTextExtentPoint32W(dc, test.c_str(), (int)test.size(), &sz);
+        if (sz.cx > maxW && !line.empty()) {
+          out.push_back(line);
+          line.assign(1, ch);
+        } else {
+          line.swap(test);
+        }
+      }
+      if (!line.empty())
+        out.push_back(line);
+    }
+    if (end == s.size())
+      break;
+    pos = end + 1;
   }
-  if (!line.empty())
-    out.push_back(line);
   return out;
+}
+
+static void AboutBuildMetrics() {
+  g_abDescLines.clear();
+  int W = AbPx(AB_W_LOG);
+  HDC screen = GetDC(nullptr);
+  HDC dc = CreateCompatibleDC(screen);
+  HGDIOBJ old = SelectObject(dc, ThFont(9));
+  TEXTMETRICW tm9 = {};
+  GetTextMetricsW(dc, &tm9);
+  g_abDescLines = WrapText(dc, L(L_ABOUT_DESC), W - 2 * AbPx(18));
+  int lineH9 = (int)(tm9.tmHeight * 1.08) + AbPx(4);
+  SelectObject(dc, ThFont(8));
+  TEXTMETRICW tm8 = {};
+  GetTextMetricsW(dc, &tm8);
+  int lineH8 = (int)(tm8.tmHeight * 1.05) + AbPx(3);
+  SelectObject(dc, old);
+  DeleteDC(dc);
+  ReleaseDC(nullptr, screen);
+
+  g_abM = AbMetrics();
+  g_abM.w = W;
+  g_abM.headerH = AbPx(72);
+  g_abM.descTop = g_abM.headerH + AbPx(14);
+  g_abM.descLineH = lineH9;
+  g_abM.descLines = (int)g_abDescLines.size();
+  g_abM.metaTop =
+      g_abM.descTop + g_abM.descLines * g_abM.descLineH + AbPx(8);
+  g_abM.metaLineH = lineH8;
+  g_abM.actionsTop = g_abM.metaTop + 2 * g_abM.metaLineH + AbPx(10);
+  g_abM.actionsH = AbPx(27);
+  g_abM.footerTop = g_abM.actionsTop + g_abM.actionsH + AbPx(4);
+  g_abM.footerH = AbPx(28);
+  g_abM.h = g_abM.footerTop + g_abM.footerH;
 }
 
 static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -5523,7 +5583,7 @@ static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     ScreenToClient(h, &pt);
     RECT cr = AbCloseRect();
-    if (pt.y < 72 && !PtInRect(&cr, pt))
+    if (pt.y < g_abM.headerH && !PtInRect(&cr, pt))
       return HTCAPTION;
     return HTCLIENT;
   }
@@ -5544,9 +5604,9 @@ static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
     Gdiplus::SolidBrush header(acry ? Gdiplus::Color(100, 10, 10, 10)
                                     : GdiCol(ThBg2()));
-    g.FillRectangle(&header, 0, 0, AB_W, 72);
+    g.FillRectangle(&header, 0, 0, g_abM.w, g_abM.headerH);
     Gdiplus::SolidBrush accent(GdiCol(ThAccent()));
-    g.FillRectangle(&accent, 0, 72, AB_W, 1);
+    g.FillRectangle(&accent, 0, g_abM.headerH, g_abM.w, 1);
     Gdiplus::SolidBrush bb(GdiCol(ThBorder()));
     Gdiplus::Pen borderPen(GdiCol(ThBorder()));
     g.DrawRectangle(&borderPen, 0, 0, rc.right - 1, rc.bottom - 1);
@@ -5560,7 +5620,8 @@ static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     {
       int cx = (rcl.left + rcl.right) / 2;
-      REAL cy = 14.5f, s = 5.0f;
+      REAL cy = (REAL)(rcl.top + rcl.bottom) / 2.0f;
+      REAL s = (REAL)AbPx(5);
       g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
       Gdiplus::Pen xp(GdiCol(hover == 3 ? RGB(255, 255, 255) : ThText()), 1.0f);
       g.DrawLine(&xp, (REAL)cx - s, cy - s, (REAL)cx + s, cy + s);
@@ -5572,33 +5633,38 @@ static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
     Gdiplus::Font f18b(mem, ThFont(18, true));
-    Gdiplus::Font f10(mem, ThFont(10));
     Gdiplus::Font f9(mem, ThFont(9));
+    Gdiplus::Font f8(mem, ThFont(8));
     Gdiplus::Font f8b(mem, ThFont(8, true));
     Gdiplus::SolidBrush txt(GdiCol(ThText()));
     Gdiplus::SolidBrush dim(GdiCol(ThDim()));
     Gdiplus::SolidBrush ac(GdiCol(ThAccent()));
     HICON ic = LoadAppIconId(GfxUiIconId(), 36);
     if (ic) {
-      DrawIconEx(mem, 18, 18, ic, 36, 36, 0, nullptr, DI_NORMAL);
+      int iconSize = AbPx(36);
+      DrawIconEx(mem, AbPx(18), AbPx(18), ic, iconSize, iconSize, 0, nullptr,
+                 DI_NORMAL);
       DestroyIcon(ic);
     }
-    g.DrawString(L(L_APPNAME), -1, &f18b, Gdiplus::PointF(64, 13), &txt);
-    g.DrawString(APP_VERSION, -1, &f9, Gdiplus::PointF(65, 38), &dim);
+    g.DrawString(L(L_APPNAME), -1, &f18b,
+                 Gdiplus::PointF((REAL)AbPx(64), (REAL)AbPx(11)), &txt);
+    g.DrawString(APP_VERSION, -1, &f9,
+                 Gdiplus::PointF((REAL)AbPx(65), (REAL)AbPx(42)), &dim);
 
-    std::wstring desc = L(L_ABOUT_DESC);
-    SelectObject(mem, ThFont(10));
-    std::vector<std::wstring> lines = WrapText(mem, desc, AB_W - 36);
-    int dy = 84;
-    for (const auto &ln : lines) {
-      g.DrawString(ln.c_str(), -1, &f10, Gdiplus::PointF(18, (REAL)dy), &txt);
-      dy += 15;
+    for (int i = 0; i < (int)g_abDescLines.size(); i++) {
+      g.DrawString(g_abDescLines[i].c_str(), -1, &f9,
+                   Gdiplus::PointF(
+                       (REAL)AbPx(18),
+                       (REAL)(g_abM.descTop + i * g_abM.descLineH)),
+                   &txt);
     }
 
-    std::wstring meta = std::wstring(L(L_DEVELOPED)) + L"\n" + L(L_LIC_LINE);
-    g.DrawString(meta.c_str(), -1, &f9,
-                 Gdiplus::RectF(18.0f, (REAL)dy + 6, (REAL)(AB_W - 36), 30.0f),
-                 &SfL(), &dim);
+    g.DrawString(L(L_DEVELOPED), -1, &f8,
+                 Gdiplus::PointF((REAL)AbPx(18), (REAL)g_abM.metaTop), &dim);
+    g.DrawString(L(L_LIC_LINE), -1, &f8,
+                 Gdiplus::PointF((REAL)AbPx(18),
+                                 (REAL)(g_abM.metaTop + g_abM.metaLineH)),
+                 &dim);
 
     RECT ru = AbUpdRect(), rd = AbDonRect();
     if (hover == 4) {
@@ -5771,13 +5837,14 @@ static void ShowAbout() {
   static AbDlg s_ab;
   s_ab = AbDlg();
   g_ab = &s_ab;
+  AboutBuildMetrics();
   RECT pr;
   GetWindowRect(g_hwnd, &pr);
-  int x = pr.left + (pr.right - pr.left - AB_W) / 2;
-  int y = pr.top + (pr.bottom - pr.top - AB_H) / 2;
+  int x = pr.left + (pr.right - pr.left - g_abM.w) / 2;
+  int y = pr.top + (pr.bottom - pr.top - g_abM.h) / 2;
   g_abHwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"OntyTaskAbout",
                               L"About OntyTask", WS_POPUP | WS_VISIBLE, x, y,
-                             AB_W, AB_H, g_hwnd, nullptr, g_hInst, &s_ab);
+                             g_abM.w, g_abM.h, g_hwnd, nullptr, g_hInst, &s_ab);
 }
 
 static void RegisterClasses() {
