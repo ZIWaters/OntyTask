@@ -8,8 +8,8 @@
 
 ## 下载
 
-- Windows x64 构建包：[OntyTask-v0.3.4-win-x64.zip](https://github.com/ZIWaters/OntyTask/releases/download/v.0.3.4/OntyTask-v0.3.4-win-x64.zip)
-- 发布页面：[Releases · ZIWaters/OntyTask](https://github.com/ZIWaters/OntyTask/releases)
+- Windows x64 构建包：[OntyTask-v0.3.4-win-x64.zip](https://github.com/ZIWaters/OntyTask/releases/download/v0.3.4/OntyTask-v0.3.4-win-x64.zip)
+- 发布页面：[OntyTask v0.3.4](https://github.com/ZIWaters/OntyTask/releases/tag/v0.3.4)
 - GitHub 仓库只存放源码；可执行文件、使用说明和许可证在 Release 压缩包中提供。
 
 ## 相对上游的主要修改
