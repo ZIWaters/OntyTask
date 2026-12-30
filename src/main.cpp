@@ -5463,7 +5463,14 @@ struct AbMetrics {
 static AbMetrics g_abM;
 static std::vector<std::wstring> g_abDescLines;
 
-static int AbPx(int v) { return MulDiv(v, GfxDpi(), 96); }
+static int AbUiScalePct() { return g_cfg.uiScale > 0 ? g_cfg.uiScale : 200; }
+static int AbPx(int v) {
+  return MulDiv(MulDiv(v, GfxDpi(), 96), AbUiScalePct(), 200);
+}
+static int AbFontPt(int pt) {
+  int r = MulDiv(pt, AbUiScalePct(), 200);
+  return r < 1 ? 1 : r;
+}
 
 static RECT AbCloseRect() {
   RECT r = {g_abM.w - AbPx(30), 0, g_abM.w, AbPx(30)};
@@ -5534,12 +5541,12 @@ static void AboutBuildMetrics() {
   int W = AbPx(AB_W_LOG);
   HDC screen = GetDC(nullptr);
   HDC dc = CreateCompatibleDC(screen);
-  HGDIOBJ old = SelectObject(dc, ThFont(9));
+  HGDIOBJ old = SelectObject(dc, ThFont(AbFontPt(9)));
   TEXTMETRICW tm9 = {};
   GetTextMetricsW(dc, &tm9);
   g_abDescLines = WrapText(dc, L(L_ABOUT_DESC), W - 2 * AbPx(18));
   int lineH9 = (int)(tm9.tmHeight * 1.08) + AbPx(4);
-  SelectObject(dc, ThFont(8));
+  SelectObject(dc, ThFont(AbFontPt(8)));
   TEXTMETRICW tm8 = {};
   GetTextMetricsW(dc, &tm8);
   int lineH8 = (int)(tm8.tmHeight * 1.05) + AbPx(3);
@@ -5632,10 +5639,10 @@ static LRESULT CALLBACK AboutProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-    Gdiplus::Font f18b(mem, ThFont(18, true));
-    Gdiplus::Font f9(mem, ThFont(9));
-    Gdiplus::Font f8(mem, ThFont(8));
-    Gdiplus::Font f8b(mem, ThFont(8, true));
+    Gdiplus::Font f18b(mem, ThFont(AbFontPt(18), true));
+    Gdiplus::Font f9(mem, ThFont(AbFontPt(9)));
+    Gdiplus::Font f8(mem, ThFont(AbFontPt(8)));
+    Gdiplus::Font f8b(mem, ThFont(AbFontPt(8), true));
     Gdiplus::SolidBrush txt(GdiCol(ThText()));
     Gdiplus::SolidBrush dim(GdiCol(ThDim()));
     Gdiplus::SolidBrush ac(GdiCol(ThAccent()));
